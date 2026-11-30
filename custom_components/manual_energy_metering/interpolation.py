@@ -7,10 +7,12 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import math
+from operator import attrgetter
 
 ONE_HOUR = timedelta(hours=1)
 LATEST_READINGS_PAGE_SIZE = 10
 ARCHIVE_READINGS_PAGE_SIZE = 100
+DEFAULT_STATISTICS_ABS_TOLERANCE = 1e-12
 
 
 class DuplicateTimestampError(ValueError):
@@ -132,18 +134,23 @@ def paginate_readings(
 
 
 def interpolate_value(readings: Iterable[Reading], at: datetime) -> float | None:
-    """Interpolate the meter value at a point in time."""
-    ordered = validate_readings(readings)
-    if not ordered:
-        return None
+    """Validate the readings and interpolate the meter value at a point in time."""
+    return interpolate_ordered_value(validate_readings(readings), at)
 
-    point = _as_utc(at)
-    timestamps = [reading.timestamp for reading in ordered]
-    return _interpolate_ordered(ordered, timestamps, point)
+
+def interpolate_ordered_value(
+    readings: Sequence[Reading], at: datetime
+) -> float | None:
+    """Interpolate a register from readings that are already sorted and validated."""
+    if not readings:
+        return None
+    return _interpolate_ordered(readings, None, _as_utc(at))
 
 
 def _interpolate_ordered(
-    ordered: Sequence[Reading], timestamps: Sequence[datetime], point: datetime
+    ordered: Sequence[Reading],
+    timestamps: Sequence[datetime] | None,
+    point: datetime,
 ) -> float:
     """Interpolate within an already validated reading sequence."""
     if point <= ordered[0].timestamp:
@@ -151,7 +158,11 @@ def _interpolate_ordered(
     if point >= ordered[-1].timestamp:
         return ordered[-1].value
 
-    current_index = bisect_left(timestamps, point)
+    current_index = (
+        bisect_left(ordered, point, key=attrgetter("timestamp"))
+        if timestamps is None
+        else bisect_left(timestamps, point)
+    )
     current = ordered[current_index]
     if current.timestamp == point:
         return current.value
@@ -222,13 +233,13 @@ def _range_is_covered(
     )
 
 
-def _same_number(previous: float, current: float) -> bool:
-    """Return whether two calculated values differ only by floating noise."""
+def _same_number(previous: float, current: float, absolute_tolerance: float) -> bool:
+    """Compare consumption values with relative and unit-scaled absolute tolerances."""
     return math.isclose(
         previous,
         current,
         rel_tol=1e-12,
-        abs_tol=1e-12,
+        abs_tol=absolute_tolerance,
     )
 
 
@@ -238,7 +249,7 @@ def _changed_interpolation_hour_starts(
     new_ordered: Sequence[Reading],
     new_timestamps: Sequence[datetime],
 ) -> set[datetime]:
-    """Return hours touched by ranges where the piecewise curves differ."""
+    """Return candidate hours for comparing hourly deltas and baseline-relative sums."""
     breakpoints = sorted(set(old_timestamps) | set(new_timestamps))
     affected_starts: set[datetime] = set()
     for start, end in zip(breakpoints, breakpoints[1:]):
@@ -251,29 +262,30 @@ def _changed_interpolation_hour_starts(
             old_end = _interpolate_ordered(old_ordered, old_timestamps, end)
             new_start = _interpolate_ordered(new_ordered, new_timestamps, start)
             new_end = _interpolate_ordered(new_ordered, new_timestamps, end)
-            if _same_number(old_start, new_start) and _same_number(
-                old_end, new_end
-            ):
+            # A relative tolerance on the register can hide small consumption edits.
+            if old_start == new_start and old_end == new_end:
                 continue
         affected_starts.update(_range_hour_starts(start, end))
     return affected_starts
 
 
 def _same_hourly_value(
-    previous: HourlyConsumption, current: HourlyConsumption
+    previous: HourlyConsumption, current: HourlyConsumption, absolute_tolerance: float
 ) -> bool:
     """Return whether two rows are equal within floating-point noise."""
     return _same_number(
-        previous.consumption, current.consumption
-    ) and _same_number(previous.cumulative, current.cumulative)
+        previous.consumption, current.consumption, absolute_tolerance
+    ) and _same_number(previous.cumulative, current.cumulative, absolute_tolerance)
 
 
 def changed_hourly_statistics(
     old_readings: Iterable[Reading],
     new_readings: Iterable[Reading],
     baseline_value: float | None = None,
+    *,
+    absolute_tolerance: float = DEFAULT_STATISTICS_ABS_TOLERANCE,
 ) -> HourlyStatisticsUpdate:
-    """Return only hourly rows whose interpolated value actually changes."""
+    """Return changed hourly rows using an absolute tolerance in the reading unit."""
     old_ordered = validate_readings(old_readings)
     new_ordered = validate_readings(new_readings)
     if baseline_value is None:
@@ -302,7 +314,8 @@ def changed_hourly_statistics(
         if old_value is not None and new_value is None:
             delete_starts.append(start)
         elif new_value is not None and (
-            old_value is None or not _same_hourly_value(old_value, new_value)
+            old_value is None
+            or not _same_hourly_value(old_value, new_value, absolute_tolerance)
         ):
             upsert.append(new_value)
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+from itertools import batched
 from typing import Any
 
 from homeassistant.components.recorder.db_schema import Statistics
@@ -16,10 +18,7 @@ from homeassistant.components.recorder.models import (
     StatisticMeanType,
     StatisticMetaData,
 )
-from homeassistant.components.recorder.statistics import (
-    async_add_external_statistics,
-    async_list_statistic_ids,
-)
+from homeassistant.components.recorder.statistics import async_list_statistic_ids
 from homeassistant.components.recorder.tasks import RecorderTask
 from homeassistant.components.recorder.util import get_instance, session_scope
 from homeassistant.config_entries import ConfigEntry
@@ -51,7 +50,6 @@ from .interpolation import (
     DEFAULT_STATISTICS_ABS_TOLERANCE,
     DuplicateTimestampError,
     HourlyConsumption,
-    HourlyStatisticsUpdate,
     Reading,
     changed_hourly_statistics,
     hourly_consumption,
@@ -62,7 +60,29 @@ from .interpolation import (
     validate_readings,
 )
 
+_LOGGER = logging.getLogger(__name__)
 _DELETE_BATCH_SIZE = 500
+_STATISTICS_BATCH_SIZE = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class _StatisticsBatch:
+    """Share one batch of UTC hours across units until recorder consumes it."""
+
+    metadata: StatisticMetaData
+    hours: tuple[HourlyConsumption, ...]
+    factor: float | None
+
+    def __iter__(self) -> Iterator[StatisticData]:
+        """Yield recorder rows, leaving unrepresentable secondary hours blank."""
+        for hour in self.hours:
+            if self.factor is not None:
+                state = hour.consumption * self.factor
+                total = hour.cumulative * self.factor
+                if math.isfinite(state) and math.isfinite(total):
+                    yield StatisticData(start=hour.start, state=state, sum=total)
+                    continue
+            yield StatisticData(start=hour.start)
 
 
 # Home Assistant exposes upserts, but no public API for deleting selected
@@ -251,7 +271,7 @@ class ManualEnergyMetering:
         return remove_listener
 
     async def async_load(self) -> None:
-        """Load readings and restore current or legacy secondary statistics."""
+        """Load readings and attempt to restore current or legacy secondary statistics."""
         stored = await self._store.async_load()
         if not stored:
             return
@@ -295,7 +315,10 @@ class ManualEnergyMetering:
         self._statistics_import_source = (
             source.strip() if isinstance(source, str) and source.strip() else None
         )
-        await self._async_restore_secondary_statistics(stored)
+        try:
+            await self._async_restore_secondary_statistics(stored)
+        except Exception:
+            _LOGGER.exception("Could not restore secondary statistics for %s", self.name)
 
     async def _async_restore_secondary_statistics(self, stored: dict[str, Any]) -> None:
         """Restore selections and reconcile missing, outdated, or removed statistics."""
@@ -341,13 +364,11 @@ class ManualEnergyMetering:
             or (factors_changed and meter_unit_class(unit) != self.unit_class)
         )
         if rebuild:
-            statistics = await self.hass.async_add_executor_job(
-                self._build_secondary_statistics, rebuild
+            batches = await self.hass.async_add_executor_job(
+                partial(self._build_secondary_statistics, allow_unavailable=True),
+                rebuild,
             )
-            for unit, rows in statistics.items():
-                async_add_external_statistics(
-                    self.hass, self._statistics_metadata(unit), rows
-                )
+            self._async_publish_batches(batches)
         disabled_units = self.disabled_secondary_units
         if disabled_units:
             # Repeat saved removals if shutdown interrupted the recorder.
@@ -383,12 +404,12 @@ class ManualEnergyMetering:
                     await self.async_update_secondary_sensor(unit, enabled)
                 return
 
-            statistics_by_unit = (
+            batches = (
                 await self.hass.async_add_executor_job(
                     self._build_secondary_statistics, (unit,)
                 )
                 if enabled
-                else {}
+                else []
             )
             selections = {**self._secondary_statistics, unit: enabled}
             await self._async_store_state(
@@ -400,9 +421,7 @@ class ManualEnergyMetering:
             )
             self._secondary_statistics = selections
             if enabled:
-                async_add_external_statistics(
-                    self.hass, self._statistics_metadata(unit), statistics_by_unit[unit]
-                )
+                self._async_publish_batches(batches)
             else:
                 get_instance(self.hass).async_clear_statistics(
                     [self.secondary_statistic_id(unit)]
@@ -415,30 +434,19 @@ class ManualEnergyMetering:
         async with self._lock:
             return
 
-    def validate_secondary_statistics_factors(self, conversion: GasConversion) -> None:
-        """Raise CsvTransferError if new factors cannot represent the saved history."""
-        maximum = 0.0
-        if len(self._readings) >= 2:
-            first = self._readings[0].value
-            last = self._readings[-1].value
-            baseline = self.statistics_baseline
-            maximum = max(last - first, abs(first - baseline), abs(last - baseline))
-        for unit in self.secondary_units:
-            if meter_unit_class(unit) != self.unit_class:
-                convert_meter_value(
-                    maximum, self.meter_type, self.unit, unit, gas_conversion=conversion
-                )
-
     def _build_secondary_statistics(
-        self, units: tuple[str, ...]
-    ) -> dict[str, list[StatisticData]]:
-        """Recreate the selected hours and convert them into each requested unit."""
+        self, units: tuple[str, ...], *, allow_unavailable: bool = False
+    ) -> list[_StatisticsBatch]:
+        """Rebuild each unit in one transaction, including empty histories."""
         buckets = tuple(
             bucket
             for bucket in hourly_consumption(self._readings, self._statistics_baseline)
             if bucket.start not in self._statistics_excluded_hours
         )
-        return {unit: self._converted_statistics_rows(buckets, unit) for unit in units}
+        # A partial rebuild must not look complete when restoring by statistic ID.
+        return self._statistics_batches(
+            (buckets,), units, allow_unavailable=allow_unavailable
+        )
 
     async def async_add_reading(self, value: Any, timestamp: Any) -> Reading:
         """Validate, persist, and publish a reading."""
@@ -454,8 +462,6 @@ class ManualEnergyMetering:
                 raise ReadingError("non_monotonic", str(err)) from err
             await self._async_save_readings(updated)
 
-        for listener in tuple(self._listeners):
-            listener()
         return reading
 
     async def async_import_readings(
@@ -538,8 +544,6 @@ class ManualEnergyMetering:
                 raise ReadingError("non_monotonic", str(err)) from err
             await self._async_save_readings(updated)
 
-        for listener in tuple(self._listeners):
-            listener()
         return reading
 
     async def async_delete_reading(self, timestamp: Any) -> Reading:
@@ -557,8 +561,6 @@ class ManualEnergyMetering:
                 ) from err
             await self._async_save_readings(updated)
 
-        for listener in tuple(self._listeners):
-            listener()
         return deleted
 
     async def _async_save_readings(
@@ -568,44 +570,14 @@ class ManualEnergyMetering:
         imported_excluded_hours: set[datetime] | None = None,
         imported_statistics_source: str | None = None,
     ) -> None:
-        """Persist readings and enqueue their minimal statistics update."""
-        old_readings = self._readings
-        old_baseline = self._statistics_baseline
-        old_excluded_hours = self._statistics_excluded_hours
-        baseline = old_baseline
-        if len(old_readings) < 2:
+        """Commit and publish the primary reading before updating secondary statistics."""
+        baseline = self._statistics_baseline
+        if len(self._readings) < 2:
             baseline = updated[0].value if updated else None
         elif baseline is None:
-            baseline = old_readings[0].value
-        reference_unit = UNIT_CUBIC_METERS if self.unit_class == "volume" else UNIT_KWH
-        statistics_update = changed_hourly_statistics(
-            old_readings,
-            updated,
-            baseline,
-            absolute_tolerance=convert_meter_value(
-                DEFAULT_STATISTICS_ABS_TOLERANCE,
-                self.meter_type,
-                reference_unit,
-                self.unit,
-            ),
-        )
-
-        if imported_excluded_hours is None:
-            excluded_hours = set(old_excluded_hours)
-            excluded_hours.difference_update(
-                item.start for item in statistics_update.upsert
-            )
-        else:
-            excluded_hours = set(imported_excluded_hours)
-        upsert = tuple(
-            item
-            for item in statistics_update.upsert
-            if item.start not in excluded_hours
-        )
-        delete_starts = set(statistics_update.delete_starts)
-        delete_starts.update(excluded_hours - old_excluded_hours)
-        statistics_update = HourlyStatisticsUpdate(
-            tuple(sorted(delete_starts)), upsert
+            baseline = self._readings[0].value
+        excluded_hours, delete_starts, batches = await self.hass.async_add_executor_job(
+            self._prepare_reading_statistics, updated, baseline, imported_excluded_hours
         )
 
         stored_baseline = baseline
@@ -616,10 +588,6 @@ class ManualEnergyMetering:
             if imported_statistics_source is not None
             else self._statistics_import_source
         )
-        converted_statistics = {
-            unit: self._converted_statistics_rows(statistics_update.upsert, unit)
-            for unit in self.secondary_units
-        }
         await self._async_store_state(
             updated,
             stored_baseline,
@@ -632,24 +600,63 @@ class ManualEnergyMetering:
         self._statistics_excluded_hours = excluded_hours
         self._statistics_import_source = source
 
-        self._async_apply_statistics_update(
-            self._statistics_metadata(),
-            statistics_update.delete_starts,
-            [
-                StatisticData(
-                    start=bucket.start,
-                    state=bucket.consumption,
-                    sum=bucket.cumulative,
+        self._async_delete_statistics_rows(self.statistic_id, delete_starts)
+        self._async_publish_batches(batches)
+        for listener in tuple(self._listeners):
+            try:
+                listener()
+            except Exception:
+                _LOGGER.exception("Could not notify a reading listener for %s", self.name)
+
+        units = self.secondary_units
+        if units and (batches or delete_starts):
+            try:
+                converted = await self.hass.async_add_executor_job(
+                    partial(self._statistics_batches, allow_unavailable=True),
+                    tuple(batch.hours for batch in batches),
+                    units,
                 )
-                for bucket in statistics_update.upsert
-            ],
+                for unit in units:
+                    self._async_delete_statistics_rows(
+                        self.secondary_statistic_id(unit), delete_starts
+                    )
+                self._async_publish_batches(converted)
+            except Exception:
+                _LOGGER.exception("Could not update secondary statistics for %s", self.name)
+
+    def _prepare_reading_statistics(
+        self,
+        updated: list[Reading],
+        baseline: float | None,
+        imported_excluded_hours: set[datetime] | None,
+    ) -> tuple[set[datetime], tuple[datetime, ...], list[_StatisticsBatch]]:
+        """Prepare the primary hours and imported gaps without consulting secondary units."""
+        reference_unit = UNIT_CUBIC_METERS if self.unit_class == "volume" else UNIT_KWH
+        update = changed_hourly_statistics(
+            self._readings,
+            updated,
+            baseline,
+            absolute_tolerance=convert_meter_value(
+                DEFAULT_STATISTICS_ABS_TOLERANCE,
+                self.meter_type,
+                reference_unit,
+                self.unit,
+            ),
         )
-        for unit, rows in converted_statistics.items():
-            self._async_apply_statistics_update(
-                self._statistics_metadata(unit),
-                statistics_update.delete_starts,
-                rows,
-            )
+        if imported_excluded_hours is None:
+            excluded_hours = self._statistics_excluded_hours.copy()
+            excluded_hours.difference_update(item.start for item in update.upsert)
+        else:
+            excluded_hours = imported_excluded_hours
+        upsert = update.upsert
+        if excluded_hours:
+            upsert = tuple(item for item in upsert if item.start not in excluded_hours)
+        delete_starts = set(update.delete_starts)
+        delete_starts.update(excluded_hours - self._statistics_excluded_hours)
+        batches = self._statistics_batches(
+            tuple(batched(upsert, _STATISTICS_BATCH_SIZE)), (self.unit,)
+        )
+        return excluded_hours, tuple(sorted(delete_starts)), batches
 
     async def _async_store_state(
         self,
@@ -676,66 +683,93 @@ class ManualEnergyMetering:
             data["gas_conversion"] = self.gas_conversion.as_input()
         await self._store.async_save(data)
 
-    def _converted_statistics_rows(
-        self, buckets: Iterable[HourlyConsumption], unit: str
-    ) -> list[StatisticData]:
-        """Convert hourly state and sum, raising a user-facing error on overflow."""
-        convert = partial(
-            convert_meter_value,
-            meter_type=self.meter_type,
-            source_unit=self.unit,
-            target_unit=unit,
-            gas_conversion=self.gas_conversion,
-        )
-        try:
-            convert(0.0)
-            return [
-                StatisticData(
-                    start=bucket.start,
-                    state=convert(bucket.consumption),
-                    sum=convert(bucket.cumulative),
-                )
-                for bucket in buckets
-            ]
-        except CsvTransferError as err:
-            error = (
-                "gas_statistics_conversion_failed"
-                if meter_unit_class(unit) != self.unit_class
-                else "secondary_statistics_conversion_failed"
+    def _statistics_batches(
+        self,
+        chunks: tuple[tuple[HourlyConsumption, ...], ...],
+        units: tuple[str, ...],
+        *,
+        allow_unavailable: bool = False,
+    ) -> list[_StatisticsBatch]:
+        """Share hours across units and optionally reject gaps before publishing."""
+        if not chunks:
+            return []
+        maximum = None
+        if not allow_unavailable:
+            maximum = max(
+                (
+                    max(abs(hour.consumption), abs(hour.cumulative))
+                    for hours in chunks
+                    for hour in hours
+                ),
+                default=0.0,
             )
-            raise ReadingError(error, str(err)) from err
+        scales = []
+        for unit in units:
+            convert = partial(
+                convert_meter_value,
+                meter_type=self.meter_type,
+                source_unit=self.unit,
+                target_unit=unit,
+                gas_conversion=self.gas_conversion,
+            )
+            try:
+                factor = convert(1.0)
+                if maximum is not None:
+                    # The largest magnitude bounds every row for a positive scale.
+                    convert(maximum)
+            except CsvTransferError as err:
+                if not allow_unavailable:
+                    if unit == self.unit:
+                        error = "invalid_value"
+                    elif meter_unit_class(unit) != self.unit_class:
+                        error = "gas_statistics_conversion_failed"
+                    else:
+                        error = "secondary_statistics_conversion_failed"
+                    raise ReadingError(error, str(err)) from err
+                _LOGGER.warning(
+                    "Secondary unit %s is unavailable for %s: %s", unit, self.name, err
+                )
+                factor = None
+            scales.append((self._statistics_metadata(unit), factor))
+        return [
+            _StatisticsBatch(metadata, batch, factor)
+            for batch in chunks
+            for metadata, factor in scales
+        ]
 
     @callback
-    def _async_apply_statistics_update(
-        self,
-        metadata: StatisticMetaData,
-        delete_starts: tuple[datetime, ...],
-        statistics: list[StatisticData],
+    def _async_delete_statistics_rows(
+        self, statistic_id: str, starts: tuple[datetime, ...]
     ) -> None:
-        """Delete and upsert only the statistic rows in an update plan."""
-        if delete_starts:
+        """Queue hour deletions for exactly one statistic."""
+        if starts:
             get_instance(self.hass).queue_task(
-                _DeleteStatisticsRowsTask(
-                    statistic_id=metadata["statistic_id"],
-                    starts=delete_starts,
-                )
+                _DeleteStatisticsRowsTask(statistic_id, starts)
             )
-        if statistics:
-            async_add_external_statistics(self.hass, metadata, statistics)
 
-    def _statistics_metadata(self, unit: str | None = None) -> StatisticMetaData:
+    @callback
+    def _async_publish_batches(self, batches: list[_StatisticsBatch]) -> None:
+        """Queue validated UTC-hour batches for iteration on the recorder thread."""
+        if batches:
+            recorder = get_instance(self.hass)
+            # The external-statistics wrapper would iterate each batch on the event loop.
+            # Our metadata and UTC hour starts are generated by the integration.
+            for batch in batches:
+                recorder.async_import_statistics(batch.metadata, batch, Statistics)
+
+    def _statistics_metadata(self, unit: str) -> StatisticMetaData:
         """Describe the primary or a secondary statistic for the Energy Dashboard."""
         statistic_id = (
-            self.statistic_id if unit is None else self.secondary_statistic_id(unit)
+            self.statistic_id if unit == self.unit else self.secondary_statistic_id(unit)
         )
         return StatisticMetaData(
             has_sum=True,
             mean_type=StatisticMeanType.NONE,
-            name=self.name if unit is None else f"{self.name} ({unit})",
+            name=self.name if unit == self.unit else f"{self.name} ({unit})",
             source=DOMAIN,
             statistic_id=statistic_id,
-            unit_class=meter_unit_class(unit or self.unit),
-            unit_of_measurement=unit or self.unit,
+            unit_class=meter_unit_class(unit),
+            unit_of_measurement=unit,
         )
 
     def _normalize_timestamp(self, value: Any) -> datetime:

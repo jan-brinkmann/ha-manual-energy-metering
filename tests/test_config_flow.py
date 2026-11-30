@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
@@ -127,6 +127,35 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.reload_entry.assert_called_once_with(self.entry.entry_id)
         self.assertEqual(_form_value(await self._open_form(), "vision_api_url"), "")
 
+    async def test_gas_reconfiguration_is_independent_of_secondary_range(self) -> None:
+        """Allow valid gas factors even when a selected statistic would overflow."""
+        self.entries.async_update_entry(
+            self.entry, data={**self.entry.data, "meter_type": "gas", "unit": "m³"}
+        )
+        meter = self.entry.runtime_data = meter_module.ManualEnergyMetering(
+            self.hass, self.entry, self.entry.title
+        )
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        with patch.object(meter_module, "get_instance"):
+            await meter.async_add_reading(10, start)
+            await meter.async_add_reading(30, start + timedelta(hours=1))
+            await meter.async_set_converted_statistics(True)
+
+        form = await self._open_form()
+        result = await self.entries.flow.async_configure(
+            form["flow_id"],
+            {
+                "vision_model": self.entry.data["vision_model"],
+                "vision_prompt": self.entry.data["vision_prompt"],
+                "gas_calorific_value": 1e307,
+                "gas_correction_factor": 1,
+            },
+        )
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        self.assertEqual(self.entry.data["gas_calorific_value"], 1e307)
+        self.assertEqual(self.entry.data["unit"], "m³")
+        self.assertEqual(meter.latest_reading.value, 30)
+
     async def test_retry_keeps_address_and_token_removal(self) -> None:
         """Keep both deletion choices after another field fails validation."""
         form = await self._open_form()
@@ -179,7 +208,7 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(self.entries, "async_setup"),
             patch.object(self.entries, "async_forward_entry_setups"),
-            patch.object(meter_module, "async_add_external_statistics"),
+            patch.object(meter_module, "get_instance"),
         ):
             menu = await self.entries.flow.async_init(
                 DOMAIN, context={"source": SOURCE_USER}

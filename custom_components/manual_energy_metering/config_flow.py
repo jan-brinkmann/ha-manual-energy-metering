@@ -55,7 +55,6 @@ from .csv_transfer import (
     parse_meter_csv,
     validate_meter_name,
 )
-from .meter import ManualEnergyMetering
 from .panel import async_register_import_ui
 from .vision import VisionError, chat_completions_url, normalize_vision_url
 
@@ -382,9 +381,6 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
                     gas_conversion = GasConversion.from_input(
                         {**entry.data, **user_input}
                     )
-                    meter = getattr(entry, "runtime_data", None)
-                    if isinstance(meter, ManualEnergyMetering):
-                        meter.validate_secondary_statistics_factors(gas_conversion)
                     updates.update(gas_conversion.as_input())
                 except CsvTransferError:
                     errors["base"] = "invalid_gas_conversion"

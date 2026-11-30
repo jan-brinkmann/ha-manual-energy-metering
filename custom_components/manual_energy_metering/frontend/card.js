@@ -746,7 +746,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
     };
   }
 
-  /** Render the reading form for a primary sensor or show its configuration status. */
+  /** Render the reading form or close the camera before showing the card status. */
   _render() {
     if (!this._config) {
       return;
@@ -758,6 +758,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
     const data = this._stateData();
     const hasEntity = Boolean(this._config.entity);
     if (hasEntity && !isPrimaryMeter(data.state)) {
+      this._closeCamera(false);
       const message =
         !data.state || data.state.state === "unavailable"
           ? t.unavailable
@@ -1277,7 +1278,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
   }
 
   /**
-   * Stop all camera tracks, remove the preview, and optionally rerender.
+   * Invalidate pending camera requests, stop all tracks, and clear the preview.
    *
    * @param {boolean} render Whether to rerender after cleanup.
    */

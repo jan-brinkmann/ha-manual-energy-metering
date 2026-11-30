@@ -227,6 +227,9 @@ neu berechnet.
 Beim Abwählen einer Einheit werden ihr Sensor und die abgeleitete
 Stundenstatistik entfernt. Beim erneuten Aktivieren baut die Integration
 die Statistik aus den gespeicherten Zählerständen auf.
+Kann eine aktivierte Sekundäreinheit einen Stundenwert nicht darstellen,
+bleibt der betroffene Wert in ihrer Statistik leer. Primäre Ablesungen und
+Statistiken werden weiterhin in der ursprünglichen Zählereinheit aktualisiert.
 
 Zwischen zwei Ablesungen wird die Differenz proportional zur tatsächlich
 verstrichenen Zeit auf Stundenintervalle verteilt. Angefangene Stunden

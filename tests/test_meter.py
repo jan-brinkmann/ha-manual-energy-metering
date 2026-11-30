@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from tempfile import TemporaryDirectory
@@ -48,12 +49,17 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         """Use real storage and capture the tasks passed to the recorder."""
         self.hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
         self.start = datetime(2026, 1, 1, tzinfo=UTC)
-        self.publish = self.enterContext(
-            patch.object(meter_module, "async_add_external_statistics")
-        )
         self.recorder = self.enterContext(
             patch.object(meter_module, "get_instance")
         ).return_value
+        self.publish = Mock()
+
+        def capture_rows(metadata, rows, table) -> None:
+            """Record the rows consumed by one hourly recorder import task."""
+            self.assertIs(table, meter_module.Statistics)
+            self.publish(metadata, list(rows))
+
+        self.recorder.async_import_statistics.side_effect = capture_rows
         self.list_statistics = self.enterContext(
             patch.object(
                 meter_module, "async_list_statistic_ids", new_callable=AsyncMock
@@ -96,7 +102,7 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("converted_value", payload["readings"][0])
 
                 await meter.async_set_converted_statistics(True)
-                metadata, rows = self.publish.call_args.args[1:]
+                metadata, rows = self.publish.call_args.args
                 payload = _meter_payload(meter)
                 self.assertEqual(
                     payload["converted_statistics"]["statistic_id"],
@@ -126,7 +132,7 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
 
         self.publish.reset_mock()
         await meter.async_add_reading(11, middle)
-        primary, converted = (call.args[2] for call in self.publish.call_args_list)
+        primary, converted = (call.args[1] for call in self.publish.call_args_list)
         self.assertEqual([row["start"] for row in primary], [self.start, middle])
         self.assertEqual([row["start"] for row in converted], [self.start, middle])
         for base_row, converted_row in zip(primary, converted, strict=True):
@@ -155,12 +161,163 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         await meter.async_add_reading(15, end)
         self.publish.assert_called_once()
         self.publish.reset_mock()
-        await meter.async_set_converted_statistics(True)
+        # A rebuilt unit gets its ID and all historical rows in the same import.
+        with patch.object(meter_module, "_STATISTICS_BATCH_SIZE", 1):
+            await meter.async_set_converted_statistics(True)
         self.publish.assert_called_once()
-        metadata, rows = self.publish.call_args.args[1:]
+        metadata, rows = self.publish.call_args.args
         self.assertEqual(metadata["statistic_id"], meter.converted_statistic_id)
         self.assertEqual([row["start"] for row in rows], [self.start, middle])
         self.assertAlmostEqual(rows[-1]["sum"], 52.25)
+
+    async def test_backfill_shares_hour_batches_across_all_units(self) -> None:
+        """Plan a multi-batch edit off the event loop and replay each recorder import."""
+        meter = self._meter("m³")
+        await meter.async_add_reading(1000, self.start)
+        for unit in meter.available_secondary_units:
+            await meter.async_set_secondary_unit(unit, True)
+        units = (meter.unit, *meter.secondary_units)
+        self.recorder.reset_mock()
+        self.recorder.async_import_statistics.side_effect = None
+
+        loop_thread = threading.get_ident()
+        convert = meter_module.convert_meter_value
+        calculate = meter_module.changed_hourly_statistics
+
+        def convert_in_worker(*args, **kwargs):
+            """Check that the conversion scale and range are validated off the loop."""
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return convert(*args, **kwargs)
+
+        def calculate_in_worker(*args, **kwargs):
+            """Check that interpolation across the gap runs off the loop."""
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return calculate(*args, **kwargs)
+
+        with (
+            patch.object(meter_module, "_STATISTICS_BATCH_SIZE", 2),
+            patch.object(meter_module, "convert_meter_value", convert_in_worker),
+            patch.object(meter_module, "changed_hourly_statistics", calculate_in_worker),
+        ):
+            await meter.async_add_reading(1005, self.start + timedelta(hours=5))
+
+        imports = self.recorder.async_import_statistics.call_args_list
+        self.assertEqual(len(imports), 3 * len(units))
+        shared_hours = {}
+        starts = {unit: [] for unit in units}
+        for call in imports:
+            metadata, batch, table = call.args
+            self.assertIs(table, meter_module.Statistics)
+            unit = metadata["unit_of_measurement"]
+            rows = list(batch)
+            self.assertEqual(list(batch), rows)  # Recorder can retry a batch.
+            self.assertLessEqual(len(rows), 2)
+            first = rows[0]["start"]
+            self.assertIs(batch.hours, shared_hours.setdefault(first, batch.hours))
+            for row in rows:
+                starts[unit].append(row["start"])
+                self.assertEqual(row["state"], meter.convert_register(1, unit))
+                self.assertEqual(
+                    row["sum"], meter.convert_register(len(starts[unit]), unit)
+                )
+        expected_starts = [self.start + timedelta(hours=i) for i in range(5)]
+        for timestamps in starts.values():
+            self.assertEqual(timestamps, expected_starts)
+
+    async def test_secondary_overflow_leaves_only_the_affected_hours_blank(self) -> None:
+        """Preserve the primary and other units through overflow, reload, and recovery."""
+        meter = self._meter("m³", gas_calorific_value=1e307, gas_correction_factor=1)
+        end = self.start + timedelta(hours=2)
+        middle = self.start + timedelta(hours=1)
+        await meter.async_add_reading(0, self.start)
+        await meter.async_add_reading(10, end)
+        await meter.async_set_secondary_unit("L", True)
+        await meter.async_set_secondary_unit("kWh", True)
+
+        self.publish.reset_mock()
+        await meter.async_update_reading(end, 20, end)
+        rows = {
+            metadata["statistic_id"]: data
+            for metadata, data in (call.args for call in self.publish.call_args_list)
+        }
+        self.assertEqual(
+            rows[meter.statistic_id],
+            [
+                {"start": self.start, "state": 10, "sum": 10},
+                {"start": middle, "state": 10, "sum": 20},
+            ],
+        )
+        self.assertEqual(rows[meter.secondary_statistic_id("L")][-1]["sum"], 20_000)
+        self.assertEqual(
+            rows[meter.converted_statistic_id],
+            [{"start": self.start, "state": 1e308, "sum": 1e308}, {"start": middle}],
+        )
+        stored = await meter._store.async_load()
+        self.assertEqual(stored["readings"][-1]["value"], 20)
+        self.assertEqual(meter.latest_reading.value, 20)
+
+        reloaded = self._meter("m³", gas_calorific_value=1e307, gas_correction_factor=1)
+        self.list_statistics.return_value = []
+        self.publish.reset_mock()
+        await reloaded.async_load()
+        self.assertEqual(reloaded.readings, meter.readings)
+        self.assertEqual(reloaded.secondary_units, meter.secondary_units)
+        rebuilt = {
+            metadata["statistic_id"]: data
+            for metadata, data in (call.args for call in self.publish.call_args_list)
+        }
+        self.assertEqual(set(rebuilt), set(rows) - {meter.statistic_id})
+        self.assertEqual(
+            rebuilt[meter.converted_statistic_id], rows[meter.converted_statistic_id]
+        )
+
+        self.publish.reset_mock()
+        await reloaded.async_update_reading(end, 10, end)
+        metadata, recovered = self.publish.call_args.args
+        self.assertEqual(metadata["statistic_id"], reloaded.converted_statistic_id)
+        self.assertAlmostEqual(recovered[-1]["sum"] / 1e308, 1)
+
+    async def test_secondary_recorder_failure_does_not_interrupt_primary_reading(self) -> None:
+        """Notify listeners and publish the primary statistic before a secondary error."""
+        meter = self._meter("m³")
+        await meter.async_add_reading(10, self.start)
+        await meter.async_set_converted_statistics(True)
+        listener = Mock()
+        meter.async_add_listener(listener)
+        end = self.start + timedelta(hours=1)
+
+        def capture_or_fail(metadata, rows, table) -> None:
+            """Set up a failing secondary Recorder enqueue."""
+            if metadata["statistic_id"] == meter.converted_statistic_id:
+                listener.assert_called_once()
+                raise RuntimeError("secondary enqueue failed")
+            self.publish(metadata, list(rows))
+
+        self.publish.reset_mock()
+        self.recorder.async_import_statistics.side_effect = capture_or_fail
+        with self.assertLogs(meter_module.__name__, level="ERROR") as logged:
+            reading = await meter.async_add_reading(14, end)
+        self.assertIn("secondary enqueue failed", "\n".join(logged.output))
+        self.assertEqual(reading, meter.latest_reading)
+        self.assertEqual((await meter._store.async_load())["readings"][-1]["value"], 14)
+        metadata, rows = self.publish.call_args.args
+        self.assertEqual(metadata["statistic_id"], meter.statistic_id)
+        self.assertEqual(rows, [{"start": self.start, "state": 4, "sum": 4}])
+
+    async def test_secondary_restore_failure_keeps_primary_available(self) -> None:
+        """Load existing readings even if querying secondary statistic IDs fails."""
+        meter = self._meter("m³")
+        await meter.async_add_reading(10, self.start)
+        await meter.async_set_converted_statistics(True)
+        self.list_statistics.side_effect = RuntimeError("secondary lookup failed")
+        reloaded = self._meter("m³")
+        with self.assertLogs(meter_module.__name__, level="ERROR") as logged:
+            await reloaded.async_load()
+        self.assertIn("secondary lookup failed", "\n".join(logged.output))
+        self.assertTrue(reloaded.converted_statistics_enabled)
+        self.assertEqual(reloaded.readings, meter.readings)
+        self.assertEqual(reloaded.statistics_baseline, 10)
+        self.assertEqual(ManualEnergyMeteringSensor(reloaded).native_value, 10)
 
     async def test_reload_and_changed_meter_factors(self) -> None:
         """Retain the setting and imported gaps when recalculating with new factors."""
@@ -192,7 +349,7 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         )
         await reconfigured.async_load()
         self.publish.assert_called_once()
-        metadata, rows = self.publish.call_args.args[1:]
+        metadata, rows = self.publish.call_args.args
         self.assertEqual(metadata["statistic_id"], meter.converted_statistic_id)
         self.assertEqual(
             [row["start"] for row in rows], [self.start + timedelta(hours=1)]
@@ -248,7 +405,7 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         self.publish.reset_mock()
         await meter.async_add_reading(12, self.start + timedelta(hours=1))
         changes = {
-            call.args[1]["unit_of_measurement"]: call.args[2][0]["state"]
+            call.args[0]["unit_of_measurement"]: call.args[1][0]["state"]
             for call in self.publish.call_args_list
         }
         self.assertEqual(changes, {"kWh": 2.0, "mWh": 2e6, "MWh": 0.002})
@@ -333,6 +490,12 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
             "sensor", DOMAIN, meter.secondary_sensor_id("m³")
         )
         self.assertEqual(set(platform.entities), {primary_id, energy_id, volume_id})
+        self.assertNotIn("state_class", self.hass.states.get(energy_id).attributes)
+        for entity_id in (primary_id, volume_id):
+            self.assertEqual(
+                self.hass.states.get(entity_id).attributes["state_class"],
+                "total_increasing",
+            )
         self.assertEqual(registry.async_get(primary_id).device_id, registry.async_get(energy_id).device_id)
         self.assertEqual(self.hass.states.get(energy_id).attributes["device_class"], "energy")
         self.assertEqual(self.hass.states.get(volume_id).attributes["device_class"], "gas")
@@ -459,28 +622,30 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.code, "statistics_not_found")
 
     async def test_sub_watt_hour_correction_updates_terawatt_hour_statistics(self) -> None:
-        """Publish a half watt-hour correction in the primary and secondary units."""
+        """Publish a sub-Wh correction to a nonzero TWh register in both units."""
         meter = self._meter("TWh", meter_type="electricity")
         end = self.start + timedelta(hours=1)
-        await meter.async_add_reading(0, self.start)
-        await meter.async_add_reading(0.000000001, end)
+        baseline = 1.0
+        await meter.async_add_reading(baseline, self.start)
+        await meter.async_add_reading(1.000000001, end)
         await meter.async_set_secondary_unit("Wh", True)
         self.publish.reset_mock()
 
-        updated = 0.0000000010005
+        updated = 1.0000000010005
         await meter.async_update_reading(end, updated, end)
 
         rows = {
             metadata["unit_of_measurement"]: row
-            for _, metadata, (row,) in (
+            for metadata, (row,) in (
                 call.args for call in self.publish.call_args_list
             )
         }
         self.assertEqual(meter.latest_reading.value, updated)
         self.assertEqual(set(rows), {"TWh", "Wh"})
+        consumption = updated - baseline
         for field in ("state", "sum"):
-            self.assertAlmostEqual(rows["TWh"][field], updated, delta=1e-24)
-            self.assertAlmostEqual(rows["Wh"][field], 1000.5)
+            self.assertAlmostEqual(rows["TWh"][field], consumption, delta=1e-24)
+            self.assertAlmostEqual(rows["Wh"][field], consumption * 1e12)
 
     async def test_archive_includes_converted_readings(self) -> None:
         """Convert displayed readings on archived pages as well as the latest page."""

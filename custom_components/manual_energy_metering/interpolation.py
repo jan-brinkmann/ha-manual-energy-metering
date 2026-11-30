@@ -234,7 +234,7 @@ def _range_is_covered(
 
 
 def _same_number(previous: float, current: float, absolute_tolerance: float) -> bool:
-    """Compare calculated values with an absolute tolerance in their own unit."""
+    """Compare consumption values with relative and unit-scaled absolute tolerances."""
     return math.isclose(
         previous,
         current,
@@ -248,9 +248,8 @@ def _changed_interpolation_hour_starts(
     old_timestamps: Sequence[datetime],
     new_ordered: Sequence[Reading],
     new_timestamps: Sequence[datetime],
-    absolute_tolerance: float,
 ) -> set[datetime]:
-    """Return hours touched by ranges where the piecewise curves differ."""
+    """Return candidate hours for comparing hourly deltas and baseline-relative sums."""
     breakpoints = sorted(set(old_timestamps) | set(new_timestamps))
     affected_starts: set[datetime] = set()
     for start, end in zip(breakpoints, breakpoints[1:]):
@@ -263,9 +262,8 @@ def _changed_interpolation_hour_starts(
             old_end = _interpolate_ordered(old_ordered, old_timestamps, end)
             new_start = _interpolate_ordered(new_ordered, new_timestamps, start)
             new_end = _interpolate_ordered(new_ordered, new_timestamps, end)
-            if _same_number(
-                old_start, new_start, absolute_tolerance
-            ) and _same_number(old_end, new_end, absolute_tolerance):
+            # A relative tolerance on the register can hide small consumption edits.
+            if old_start == new_start and old_end == new_end:
                 continue
         affected_starts.update(_range_hour_starts(start, end))
     return affected_starts
@@ -299,7 +297,7 @@ def changed_hourly_statistics(
     old_timestamps = [reading.timestamp for reading in old_ordered]
     new_timestamps = [reading.timestamp for reading in new_ordered]
     affected_starts = _changed_interpolation_hour_starts(
-        old_ordered, old_timestamps, new_ordered, new_timestamps, absolute_tolerance
+        old_ordered, old_timestamps, new_ordered, new_timestamps
     )
     if not affected_starts:
         return HourlyStatisticsUpdate((), ())

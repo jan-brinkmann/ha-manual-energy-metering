@@ -1578,6 +1578,14 @@ class IntegrationIdentityTests(unittest.TestCase):
             card.index("  async _openCamera()") :
             card.index("  async _requestRearCameraStream()")
         ]
+        status_branch = card[
+            card.index("if (hasEntity && !isPrimaryMeter(data.state))") :
+            card.index("const showName = this._config.show_name")
+        ]
+        self.assertLess(
+            status_branch.index("this._closeCamera(false);"),
+            status_branch.index("this.shadowRoot.innerHTML ="),
+        )
         self.assertLess(
             capture_method.index("this._closeCamera();"),
             capture_method.index("const blob = await blobPromise;"),

@@ -214,6 +214,9 @@ volume and energy uses the meter's calorific value and volume correction factor.
 Changes to either factor recalculate the affected history. Clearing a unit's
 checkbox removes its sensor and derived hourly statistic. Enabling it again
 rebuilds the statistic from the stored readings.
+If an enabled secondary unit cannot represent an hourly value, its affected
+hour has no numeric statistic. The primary readings and statistics continue
+to update in the meter's original unit.
 
 Between two readings, the difference is distributed proportionally to the
 actual elapsed time across hourly intervals. Partial hours receive the

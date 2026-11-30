@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 
 from homeassistant.components.sensor import (
@@ -45,6 +46,7 @@ from .const import (
 from .csv_transfer import meter_unit_class
 from .meter import ManualEnergyMetering
 
+_LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
 
 
@@ -53,7 +55,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up the primary sensor and maintain the selected secondary sensors."""
+    """Set up the primary sensor before reconciling optional secondary sensors."""
     meter: ManualEnergyMetering = entry.runtime_data
     platform = async_get_current_platform()
     registry = er.async_get(hass)
@@ -77,18 +79,19 @@ async def async_setup_entry(
             if registry.async_get(entity_id) is not None:
                 registry.async_remove(entity_id)
 
-    for unit in meter.disabled_secondary_units:
-        await update_secondary_sensor(unit, False)
+    async_add_entities([ManualEnergyMeteringSensor(meter)])
     meter.async_update_secondary_sensor = update_secondary_sensor
-    async_add_entities(
-        [
-            ManualEnergyMeteringSensor(meter),
-            *(
-                ManualEnergyMeteringSensor(meter, unit)
-                for unit in meter.secondary_units
-            ),
-        ]
-    )
+    for units, enabled in (
+        (meter.disabled_secondary_units, False),
+        (meter.secondary_units, True),
+    ):
+        for unit in units:
+            try:
+                await update_secondary_sensor(unit, enabled)
+            except Exception:
+                _LOGGER.exception(
+                    "Could not restore secondary sensor %s for %s", unit, meter.name
+                )
 
 
 class ManualEnergyMeteringSensor(SensorEntity):
@@ -97,13 +100,12 @@ class ManualEnergyMeteringSensor(SensorEntity):
     _attr_has_entity_name = True
     _attr_name = None
     _attr_should_poll = False
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
     _unrecorded_attributes = frozenset({ATTR_RECENT_READINGS})
 
     def __init__(
         self, meter: ManualEnergyMetering, secondary_unit: str | None = None
     ) -> None:
-        """Initialize the sensor and suggest distinct IDs for case-sensitive units."""
+        """Set up a register sensor, enabling totals only for fixed-scale units."""
         self._meter = meter
         self._secondary_unit = secondary_unit
         unit = secondary_unit or meter.unit
@@ -119,9 +121,12 @@ class ManualEnergyMeteringSensor(SensorEntity):
             self.entity_id = f"sensor.{object_id}"
         self._attr_native_unit_of_measurement = unit
         self._attr_suggested_unit_of_measurement = unit
+        unit_class = meter_unit_class(unit)
+        if unit_class == meter.unit_class:
+            self._attr_state_class = SensorStateClass.TOTAL_INCREASING
         if meter.meter_type == METER_TYPE_WATER:
             self._attr_device_class = SensorDeviceClass.WATER
-        elif meter.meter_type == METER_TYPE_GAS and meter_unit_class(unit) == "volume":
+        elif meter.meter_type == METER_TYPE_GAS and unit_class == "volume":
             self._attr_device_class = SensorDeviceClass.GAS
         else:
             self._attr_device_class = SensorDeviceClass.ENERGY

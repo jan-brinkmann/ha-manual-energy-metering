@@ -251,20 +251,6 @@ Ablesung wird kein Verbrauch extrapoliert.
    Zustandszahl aus den obigen Standardeinstellungen einen Energieverbrauch von
    `52,25 kWh`. Weitere Zählerstände trägst du wie gewohnt in `m³` ein.
 
-### Kumulierter Verbrauch
-
-Wenn auf der Geräteseite bereits **Kumulierter Verbrauch** vorhanden ist,
-kannst du die Entität dort aktivieren. Der Sensor zeigt den
-Verbrauch seit der ältesten gespeicherten Ablesung in der primären Zählereinheit.
-Ändert sich die erste Ablesung, werden Gesamtwert und Stundenverlauf vom neuen
-Anfangswert aus berechnet.
-
-Wähle den Sensor im **Verlauf** aus, um die Stundenkurve aus den Ablesedaten zu
-sehen. Die Integration entfernt die automatisch aufgezeichneten Zustandswechsel
-dieses Sensors, auch die aus früheren Versionen. So überdecken sie die
-Stundenkurve nicht. Ab Home Assistant 2026.11.1 öffnet **Kumulierten Verbrauch
-öffnen** auf der Zählerseite dieselbe berechnete Kurve.
-
 ## Dashboard-Karte
 
 Mit der Dashboard-Karte **Manuelle Energiemessung** kannst du einen Zählerstand

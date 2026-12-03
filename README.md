@@ -239,20 +239,6 @@ the first or after the last reading.
    described above, the difference of `5 m³` represents `52.25 kWh` of
    consumption. Continue entering readings in `m³`.
 
-### Cumulative consumption
-
-If your device already has a **Cumulative consumption** entity, you can enable
-it on the meter device page. The sensor reports the consumption since the earliest
-stored reading in the meter's primary unit. If you backdate or correct that first
-reading, both the total and its hourly history are recalculated from the new
-starting value.
-
-Select the sensor in **History** to see its hourly curve based on the reading
-dates. The integration discards automatically recorded state changes for this
-sensor, including any from earlier versions, so they do not obscure the hourly
-curve. With Home Assistant 2026.11.1 or later, **Open cumulative consumption
-history** on the meter's management page opens the same calculated curve.
-
 ## Dashboard card
 
 The **Manual Energy Metering** dashboard card lets you enter a reading directly

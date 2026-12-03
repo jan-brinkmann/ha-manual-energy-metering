@@ -208,17 +208,19 @@ Zählerstände in der gewählten Zählereinheit.
 
 ## Energy Dashboard
 
-Nach mindestens zwei Ablesungen erscheint für den Zähler eine Statistik mit dem
-Namen des Zählers. Ihre ID hat die Form
-`manual_energy_metering:<interne_zaehler_id>`. Die konkrete ID steht auf der
-Verwaltungsseite des Zählers und außerdem im Attribut `statistic_id` der
-Sensorentität.
+Wähle die Zählerentität von der Geräteseite, zum Beispiel `sensor.wasserzaehler`,
+im **Verlauf** und unter **Einstellungen > Dashboards > Energie** aus. Auf der
+Verwaltungsseite öffnet **Verbrauchsverlauf öffnen** den vollständigen Zeitraum
+der Ablesungen. Der Verlauf zeigt den berechneten Zählerstand am Stundenende.
+Das Energy Dashboard verwendet den Stundenverbrauch aus denselben Ablesungen.
 
-Wähle diese Statistik in **Einstellungen > Dashboards > Energie** passend als
-Netzverbrauch, Gasverbrauch oder Wasserverbrauch aus. Verwende für die
-rückwirkend interpolierten Daten die Statistik mit dem Präfix
-`manual_energy_metering:` und nicht die automatisch vom aktuellen Sensorzustand
-erzeugte Statistik `sensor.*`.
+Nach einem Update wechselt das Energy Dashboard automatisch von der bisherigen
+`manual_energy_metering:`-Statistik zur passenden Zählerentität, sobald deren
+Statistik verfügbar ist. Die bisherigen IDs werden für vorhandene Verweise wie
+Statistikkarten weiter aktualisiert. Das Dashboard übernimmt Änderungen der
+Entitäts-ID. Wird die Entität deaktiviert oder vom Recorder ausgeschlossen,
+wechselt das Dashboard zur bisherigen Statistik zurück. Sobald die Historie
+der Entität wieder verfügbar ist, verwendet das Dashboard wieder die Entität.
 
 Jede sekundäre Entität hat eine eigene, kopierbare Statistik-ID. Die Umrechnung
 zwischen Gasvolumen und Energie verwendet den Brennwert und die Zustandszahl
@@ -248,6 +250,20 @@ Ablesung wird kein Verbrauch extrapoliert.
    Gasverbrauch aus. Die Differenz von `5 m³` ergibt mit Brennwert und
    Zustandszahl aus den obigen Standardeinstellungen einen Energieverbrauch von
    `52,25 kWh`. Weitere Zählerstände trägst du wie gewohnt in `m³` ein.
+
+### Kumulierter Verbrauch
+
+Wenn auf der Geräteseite bereits **Kumulierter Verbrauch** vorhanden ist,
+kannst du die Entität dort aktivieren. Der Sensor zeigt den
+Verbrauch seit der ältesten gespeicherten Ablesung in der primären Zählereinheit.
+Ändert sich die erste Ablesung, werden Gesamtwert und Stundenverlauf vom neuen
+Anfangswert aus berechnet.
+
+Wähle den Sensor im **Verlauf** aus, um die Stundenkurve aus den Ablesedaten zu
+sehen. Die Integration entfernt die automatisch aufgezeichneten Zustandswechsel
+dieses Sensors, auch die aus früheren Versionen. So überdecken sie die
+Stundenkurve nicht. Ab Home Assistant 2026.11.1 öffnet **Kumulierten Verbrauch
+öffnen** auf der Zählerseite dieselbe berechnete Kurve.
 
 ## Dashboard-Karte
 
@@ -312,11 +328,10 @@ Das Verzeichnis `.storage` ist versteckt und gehört zur internen Datenhaltung v
 Home Assistant. Für die normale Nutzung muss und sollte diese Datei nicht manuell
 geöffnet oder bearbeitet werden.
 
-Die normale Home-Assistant-Zustandshistorie einer Sensorentität kann nicht
-rückdatiert werden. Sie zeigt deshalb, wann ein Zählerstand in Home Assistant
-eingegeben wurde. Das bedeutet nicht, dass der Ablesezeitpunkt verloren ging. Für
-rückwirkende Diagramme und das Energy Dashboard wird die separate interpolierte
-Langzeitstatistik `manual_energy_metering:*` verwendet.
+Der Zähler berechnet die Stundenwerte für den Verlauf und das Energy Dashboard
+aus den gespeicherten Ablesezeitpunkten. Die Integration ersetzt für diese
+Entitäten die automatisch aufgezeichnete Zustandshistorie durch die berechnete
+Stundenkurve.
 
 ## Beispiele
 

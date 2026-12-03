@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from functools import partial
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -55,7 +56,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up the primary sensor before reconciling optional secondary sensors."""
+    """Set up the meter sensors and reconcile optional secondary units."""
     meter: ManualEnergyMetering = entry.runtime_data
     platform = async_get_current_platform()
     registry = er.async_get(hass)
@@ -67,19 +68,28 @@ async def async_setup_entry(
         )
         if enabled:
             registry_entry = registry.async_get(entity_id) if entity_id else None
-            if registry_entry is None or (
-                not registry_entry.disabled and entity_id not in platform.entities
-            ):
+            if registry_entry is not None and registry_entry.disabled:
+                await meter.async_restore_dashboard_source(
+                    unit, registry_entry.entity_id
+                )
+            elif entity_id not in platform.entities:
                 await platform.async_add_entities(
                     [ManualEnergyMeteringSensor(meter, unit)]
                 )
         elif entity_id is not None:
             if (entity := platform.entities.get(entity_id)) is not None:
                 await entity.async_remove(force_remove=True)
+            meter.async_clear_entity_history(entity_id)
             if registry.async_get(entity_id) is not None:
                 registry.async_remove(entity_id)
 
-    async_add_entities([ManualEnergyMeteringSensor(meter)])
+    primary_id = registry.async_get_entity_id("sensor", DOMAIN, meter.meter_id)
+    if primary_id and (primary := registry.async_get(primary_id)) and primary.disabled:
+        await meter.async_restore_dashboard_source(meter.unit, primary_id)
+    sensors = [ManualEnergyMeteringSensor(meter)]
+    if registry.async_get_entity_id("sensor", DOMAIN, meter.cumulative_sensor_id):
+        sensors.append(ManualEnergyMeteringSensor(meter, cumulative=True))
+    async_add_entities(sensors)
     meter.async_update_secondary_sensor = update_secondary_sensor
     for units, enabled in (
         (meter.disabled_secondary_units, False),
@@ -95,26 +105,36 @@ async def async_setup_entry(
 
 
 class ManualEnergyMeteringSensor(SensorEntity):
-    """Represent the primary register or a computed register on the same device."""
+    """Represent a register or the cumulative consumption on the meter device."""
 
     _attr_has_entity_name = True
-    _attr_name = None
     _attr_should_poll = False
     _unrecorded_attributes = frozenset({ATTR_RECENT_READINGS})
 
     def __init__(
-        self, meter: ManualEnergyMetering, secondary_unit: str | None = None
+        self,
+        meter: ManualEnergyMetering,
+        secondary_unit: str | None = None,
+        *,
+        cumulative: bool = False,
     ) -> None:
-        """Set up a register sensor, enabling totals only for fixed-scale units."""
+        """Set up a register or an opt-in sensor with its own dated statistics."""
         self._meter = meter
         self._secondary_unit = secondary_unit
+        self._cumulative = cumulative
+        self._previous_entity_id: str | None = None
         unit = secondary_unit or meter.unit
-        self._attr_name = secondary_unit
-        self._attr_unique_id = (
-            meter.meter_id
-            if secondary_unit is None
-            else meter.secondary_sensor_id(unit)
-        )
+        if cumulative:
+            self._attr_entity_registry_enabled_default = False
+            self._attr_translation_key = "cumulative_consumption"
+            self._attr_unique_id = meter.cumulative_sensor_id
+        else:
+            self._attr_name = secondary_unit
+            self._attr_unique_id = (
+                meter.meter_id
+                if secondary_unit is None
+                else meter.secondary_sensor_id(unit)
+            )
         suffix = SECONDARY_UNIT_ID_SUFFIXES.get(unit)
         if secondary_unit is not None and suffix is not None:
             object_id = slugify(f"{meter.name}_{suffix}")
@@ -122,8 +142,9 @@ class ManualEnergyMeteringSensor(SensorEntity):
         self._attr_native_unit_of_measurement = unit
         self._attr_suggested_unit_of_measurement = unit
         unit_class = meter_unit_class(unit)
-        if unit_class == meter.unit_class:
-            self._attr_state_class = SensorStateClass.TOTAL_INCREASING
+        self._attr_state_class = (
+            SensorStateClass.TOTAL if cumulative else SensorStateClass.TOTAL_INCREASING
+        )
         if meter.meter_type == METER_TYPE_WATER:
             self._attr_device_class = SensorDeviceClass.WATER
         elif meter.meter_type == METER_TYPE_GAS and unit_class == "volume":
@@ -139,16 +160,19 @@ class ManualEnergyMeteringSensor(SensorEntity):
 
     @property
     def native_value(self) -> float | None:
-        """Return the current interpolation in the sensor's native unit."""
-        value = self._meter.value_at(dt_util.utcnow())
+        """Return the current register or consumption in the sensor's native unit."""
+        now = dt_util.utcnow()
+        if self._cumulative:
+            return self._meter.cumulative_consumption_at(now)
+        value = self._meter.value_at(now)
         if value is None or self._secondary_unit is None:
             return value
         return self._meter.convert_register(value, self._secondary_unit)
 
     @property
     def extra_state_attributes(self) -> dict[str, object] | None:
-        """Expose the reading-entry card's metadata on the primary entity."""
-        if self._secondary_unit is not None:
+        """Expose reading-entry metadata on the primary register sensor."""
+        if self._cumulative or self._secondary_unit is not None:
             return None
         latest = self._meter.latest_reading
         return {
@@ -179,14 +203,73 @@ class ManualEnergyMeteringSensor(SensorEntity):
         }
 
     async def async_added_to_hass(self) -> None:
-        """Subscribe to stored reading and interpolation updates."""
+        """Start the sensor's dated history and subscribe to meter updates."""
         await super().async_added_to_hass()
+        if self._cumulative:
+            self.async_on_remove(self._meter.async_stop_cumulative_history)
+            await self._meter.async_start_cumulative_history(self.entity_id)
+        else:
+            unit = self._secondary_unit or self._meter.unit
+            entity_id = self.entity_id
+            previous_id = self._previous_entity_id
+            self._previous_entity_id = entity_id
+            if self._meter.async_attach_entity_history(unit, entity_id):
+                self.async_on_remove(
+                    partial(self._meter.async_detach_entity_history, unit, entity_id)
+                )
+                task = self.hass.async_create_background_task(
+                    self._async_backfill_history(unit, entity_id, previous_id),
+                    f"Backfill statistics for {entity_id}",
+                )
+                self.async_on_remove(task.cancel)
+            else:
+                await self._meter.async_restore_dashboard_source(
+                    unit, entity_id, previous_id
+                )
         self.async_on_remove(self._meter.async_add_listener(self._handle_update))
         self.async_on_remove(
             async_track_time_interval(
                 self.hass, self._handle_interval, timedelta(minutes=1)
             )
         )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Restore the legacy source when the registry disables this register."""
+        if not self._cumulative and self.registry_entry and self.registry_entry.disabled:
+            unit = self._secondary_unit or self._meter.unit
+            await self._meter.async_restore_dashboard_source(unit, self.entity_id)
+        await super().async_will_remove_from_hass()
+
+    async def _async_backfill_history(
+        self, unit: str, entity_id: str, previous_id: str | None
+    ) -> None:
+        """Publish the dated rows before moving this meter's dashboard references."""
+        try:
+            if not await self._meter.async_backfill_entity_history(unit, entity_id):
+                return
+            await self._meter.async_migrate_dashboard_source(
+                unit, entity_id, previous_id
+            )
+        except Exception:
+            _LOGGER.exception("Could not reconcile history for %s", entity_id)
+
+    @callback
+    def _async_write_ha_state(self) -> None:
+        """Publish the current value while showing the dated readings in History."""
+        unit = self._secondary_unit or self._meter.unit
+        use_dated_history = self.entity_id == (
+            self._meter.recorded_cumulative_entity_id
+            if self._cumulative
+            else self._meter.energy_statistic_id(unit)
+        )
+        previous = self.hass.states.get(self.entity_id) if use_dated_history else None
+        super()._async_write_ha_state()
+        if use_dated_history:
+            current = self.hass.states.get(self.entity_id)
+            if current is not None and current is not previous:
+                self._meter.async_discard_state_history(
+                    self.entity_id, current.last_updated
+                )
 
     @callback
     def _handle_update(self) -> None:
@@ -195,6 +278,6 @@ class ManualEnergyMeteringSensor(SensorEntity):
 
     @callback
     def _handle_interval(self, now) -> None:
-        """Refresh the displayed interpolation between dated readings."""
-        if self._meter.is_interpolating_at(now):
+        """Refresh cumulative values and any ongoing register interpolation."""
+        if self._cumulative or self._meter.is_interpolating_at(now):
             self.async_write_ha_state()

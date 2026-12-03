@@ -25,9 +25,11 @@ const TRANSLATIONS = {
     fallbackTitle: "Meter readings",
     description:
       "Add, edit, delete, and browse this meter's readings. Readings can also be entered between two existing readings. After a reading is added, edited, or deleted, the interpolation is adjusted accordingly.",
-    primaryEntity: "Primary entity ({unit})",
+    consumptionStatistic: "Consumption statistic ({unit})",
     secondaryEntities: "Secondary entities",
     energyStatistic: "Energy Dashboard statistic",
+    openConsumptionHistory: "Open consumption history",
+    openCumulativeHistory: "Open cumulative consumption history",
     newReading: "Add a new meter reading",
     editReading: "Edit meter reading",
     dateTime: "Reading date and time",
@@ -163,9 +165,11 @@ const TRANSLATIONS = {
     fallbackTitle: "Zählerstände",
     description:
       "Hier kannst du die Zählerstände dieses Zählers eintragen, bearbeiten, löschen und ansehen. Zählerstände können auch zwischen zwei vorhandenen Zählerständen eingetragen werden. Nach dem Eintragen, Bearbeiten oder Löschen eines Zählerstands wird die Interpolation entsprechend angepasst.",
-    primaryEntity: "Primäre Entität ({unit})",
+    consumptionStatistic: "Verbrauchsstatistik ({unit})",
     secondaryEntities: "Sekundäre Entitäten",
     energyStatistic: "Statistik für das Energy Dashboard",
+    openConsumptionHistory: "Verbrauchsverlauf öffnen",
+    openCumulativeHistory: "Kumulierten Verbrauch öffnen",
     newReading: "Neuen Zählerstand eintragen",
     editReading: "Zählerstand bearbeiten",
     dateTime: "Ablesedatum und Uhrzeit",
@@ -2526,7 +2530,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render statistic references and the secondary unit selection.
+   * Render statistics, available history links, and the secondary unit selection.
    *
    * @returns {string} Reference HTML or an empty string.
    */
@@ -2535,7 +2539,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       return "";
     }
     const t = this._t;
-    const statistics = this._data.secondary_statistics || {};
+    const historyUrl =
+      this._hass?.panels?.history && this._data.statistics_history_url;
+    const cumulativeUrl =
+      this._hass?.panels?.history && this._data.cumulative_history_url;
+    const statistic = this._data.energy_statistic_id || this._data.statistic_id;
+    const statistics = this._data.secondary_energy_statistics
+      || this._data.secondary_statistics || {};
     const units = (this._data.available_units || []).filter(
       (unit) => unit !== this._data.unit
     );
@@ -2543,8 +2553,14 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       ?? Boolean(Object.keys(statistics).length);
     return `
       <div class="statistic-reference">
-        <span>${this._escape(t.primaryEntity.replace("{unit}", this._data.unit))}</span>
-        <code title="${this._escapeAttribute(t.energyStatistic)}">${this._escape(this._data.statistic_id)}</code>
+        <span>${this._escape(t.consumptionStatistic.replace("{unit}", this._data.unit))}</span>
+        <code title="${this._escapeAttribute(t.energyStatistic)}">${this._escape(statistic)}</code>
+        ${historyUrl
+          ? `<a href="${this._escapeAttribute(historyUrl)}">${this._escape(t.openConsumptionHistory)}</a>`
+          : ""}
+        ${cumulativeUrl
+          ? `<a href="${this._escapeAttribute(cumulativeUrl)}">${this._escape(t.openCumulativeHistory)}</a>`
+          : ""}
       </div>
       ${units.length ? `
         <details class="secondary-entities" ${open ? "open" : ""}>
@@ -2680,6 +2696,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       }
       .statistic-reference span {
         color: var(--secondary-text-color);
+      }
+      .statistic-reference a {
+        color: var(--link-text-color, var(--primary-color));
       }
       .statistic-reference code {
         max-width: 100%;

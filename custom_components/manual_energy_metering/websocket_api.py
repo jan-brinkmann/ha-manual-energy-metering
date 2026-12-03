@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlencode
 
 import voluptuous as vol
+from awesomeversion import AwesomeVersion
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import __version__
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers import config_validation as cv
@@ -37,7 +40,7 @@ from .csv_transfer import (
     export_meter_csv,
     export_statistics_csv,
 )
-from .interpolation import hourly_consumption, paginate_readings
+from .interpolation import ONE_HOUR, Reading, hourly_consumption, paginate_readings
 from .meter import ManualEnergyMetering, ReadingError
 from .statistics_export import (
     async_export_statistic,
@@ -55,6 +58,7 @@ WS_SET_SECONDARY_UNIT = f"{DOMAIN}/statistics/set_secondary_unit"
 WS_LIST_EXPORT_STATISTICS = f"{DOMAIN}/statistics/list"
 WS_EXPORT_STATISTIC = f"{DOMAIN}/statistics/export"
 PAGE_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
+_HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.1"
 
 
 def async_register_websocket_commands(hass: HomeAssistant) -> None:
@@ -93,14 +97,40 @@ def _meter_for_message(
     return entry.runtime_data
 
 
+def _statistics_history_url(
+    statistic_id: str, readings: tuple[Reading, ...]
+) -> str | None:
+    """Link to History for a statistic with at least two chronological readings."""
+    if len(readings) < 2 or (
+        ":" in statistic_id and not _HISTORY_SUPPORTS_EXTERNAL_STATISTICS
+    ):
+        return None
+
+    last_reading = readings[-1].timestamp
+    end = last_reading.replace(minute=0, second=0, microsecond=0)
+    if end < last_reading:
+        # History places each hourly statistic at the end of its hour.
+        end += ONE_HOUR
+    params = urlencode(
+        {
+            "entity_id": statistic_id,
+            "start_date": readings[0].timestamp.isoformat(),
+            "end_date": end.isoformat(),
+            "back": "1",
+        }
+    )
+    return f"/history?{params}"
+
+
 def _meter_payload(
     meter: ManualEnergyMetering, requested_page: int | None = None
 ) -> dict[str, Any]:
-    """Serialize a reading page and the register values for each secondary unit."""
+    """Serialize a reading page, secondary registers, and available history links."""
     all_readings = meter.readings
     readings, page, page_count = paginate_readings(all_readings, requested_page)
     converted_unit = meter.converted_statistics_unit
     secondary_units = meter.secondary_units
+    energy_statistic_id = meter.energy_statistic_id(meter.unit)
     reading_items = []
     for reading in readings:
         converted_values = {
@@ -119,8 +149,20 @@ def _meter_payload(
         "name": meter.name,
         CONF_METER_TYPE: meter.meter_type,
         ATTR_STATISTIC_ID: meter.statistic_id,
+        "energy_statistic_id": energy_statistic_id,
+        "statistics_history_url": _statistics_history_url(
+            energy_statistic_id, all_readings
+        ),
+        "cumulative_history_url": (
+            _statistics_history_url(meter.cumulative_statistic_id, all_readings)
+            if meter.cumulative_entity_id is not None
+            else None
+        ),
         "secondary_statistics": {
             unit: meter.secondary_statistic_id(unit) for unit in secondary_units
+        },
+        "secondary_energy_statistics": {
+            unit: meter.energy_statistic_id(unit) for unit in secondary_units
         },
         "converted_statistics": (
             {

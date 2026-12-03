@@ -10,8 +10,10 @@ from datetime import UTC, datetime, timedelta
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 try:
+    from homeassistant.components.recorder.tasks import PurgeEntitiesTask
     from homeassistant.config_entries import (
         ConfigEntries,
         ConfigEntry,
@@ -23,8 +25,14 @@ try:
     from custom_components.manual_energy_metering import meter as meter_module
     from custom_components.manual_energy_metering import sensor as sensor_platform
     from custom_components.manual_energy_metering import statistics_export
+    from custom_components.manual_energy_metering import (
+        websocket_api as websocket_api_module,
+    )
     from custom_components.manual_energy_metering.const import DOMAIN
     from custom_components.manual_energy_metering.csv_transfer import CsvTransferError
+    from custom_components.manual_energy_metering.entity_statistics import (
+        ManageEntityStatistics,
+    )
     from custom_components.manual_energy_metering.meter import (
         ManualEnergyMetering,
         ReadingError,
@@ -438,7 +446,8 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meter.secondary_units, ())
 
     async def _setup_sensor_platform(
-        self, unit: str, *, meter_type: str = "gas"
+        self, unit: str, *, meter_type: str = "gas", legacy_cumulative: bool = False,
+        record_cumulative: bool = True,
     ) -> tuple[ManualEnergyMetering, entity_platform.EntityPlatform]:
         """Set up a meter's sensors in Home Assistant's real registries."""
         self.hass.config_entries = entries = ConfigEntries(self.hass, {})
@@ -461,6 +470,19 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(entries, "async_setup"):
             await entries.async_add(entry)
         meter = entry.runtime_data = ManualEnergyMetering(self.hass, entry, entry.title)
+        if legacy_cumulative:
+            cumulative = entity_registry.async_get(self.hass).async_get_or_create(
+                "sensor",
+                DOMAIN,
+                meter.cumulative_sensor_id,
+                config_entry=entry,
+                disabled_by=entity_registry.RegistryEntryDisabler.INTEGRATION,
+            )
+            def include_cumulative(entity_id: str) -> bool:
+                """Record only the cumulative sensor when the test enables it."""
+                return record_cumulative and entity_id == cumulative.entity_id
+
+            self.recorder.entity_filter.side_effect = include_cumulative
         platform = entity_platform.EntityPlatform(
             hass=self.hass,
             logger=logging.getLogger(__name__),
@@ -490,8 +512,8 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
             "sensor", DOMAIN, meter.secondary_sensor_id("m³")
         )
         self.assertEqual(set(platform.entities), {primary_id, energy_id, volume_id})
-        self.assertNotIn("state_class", self.hass.states.get(energy_id).attributes)
-        for entity_id in (primary_id, volume_id):
+        self.assertIsNone(registry.async_get_entity_id("sensor", DOMAIN, meter.cumulative_sensor_id))
+        for entity_id in (primary_id, energy_id, volume_id):
             self.assertEqual(
                 self.hass.states.get(entity_id).attributes["state_class"],
                 "total_increasing",
@@ -506,12 +528,130 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(registry.async_get(energy_id))
         self.assertIsNone(self.hass.states.get(energy_id))
         self.assertIsNotNone(self.hass.states.get(volume_id))
-        self.recorder.async_clear_statistics.assert_called_once_with(
-            [f"{DOMAIN}:meter_converted"]
+        self.assertEqual(
+            [call.args[0] for call in self.recorder.async_clear_statistics.call_args_list],
+            [[f"{DOMAIN}:meter_converted"], [energy_id]],
         )
 
         await meter.async_set_secondary_unit("kWh", True)
         self.assertIn(energy_id, platform.entities)
+
+    async def test_cumulative_sensor_backfills_registered_entity_and_rebases(self) -> None:
+        """Enable the sensor and refresh both histories when the zero point changes."""
+        meter, platform = await self._setup_sensor_platform(
+            "kWh", meter_type="electricity", legacy_cumulative=True
+        )
+        registry = entity_registry.async_get(self.hass)
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, meter.cumulative_sensor_id)
+        self.assertTrue(registry.async_get(entity_id).disabled)
+        self.assertIsNone(self.hass.states.get(entity_id))
+
+        await meter.async_add_reading(1000, self.start)
+        await meter.async_add_reading(1020, self.start + timedelta(hours=1))
+        await meter.async_add_reading(1035, self.start + timedelta(hours=2))
+        self.assertIsNone(_meter_payload(meter)["cumulative_history_url"])
+
+        self.publish.reset_mock()
+        registry.async_update_entity(entity_id, disabled_by=None)
+        await platform.async_add_entities([
+            ManualEnergyMeteringSensor(meter, cumulative=True)
+        ])
+        self.assertEqual(meter.cumulative_entity_id, entity_id)
+        self.assertEqual(float(self.hass.states.get(entity_id).state), 35)
+        self.assertEqual(self.hass.states.get(entity_id).attributes["state_class"], "total")
+        manage_call, purge_call = self.recorder.queue_task.call_args_list
+        self.assertEqual(manage_call.args[0], ManageEntityStatistics(entity_id, True))
+        purge = purge_call.args[0]
+        self.assertIsInstance(purge, PurgeEntitiesTask)
+        self.assertTrue(purge.entity_filter(entity_id))
+        primary_id = registry.async_get_entity_id("sensor", DOMAIN, meter.meter_id)
+        self.assertFalse(purge.entity_filter(primary_id))
+        self.assertGreater(purge.purge_before, self.hass.states.get(entity_id).last_updated)
+        platform.entities[entity_id].async_write_ha_state()
+        self.assertEqual(self.recorder.queue_task.call_count, 2)
+
+        for expected_id, source, call in zip(
+            (entity_id, meter.cumulative_statistic_id),
+            ("recorder", DOMAIN),
+            self.publish.call_args_list,
+            strict=True,
+        ):
+            metadata, rows = call.args
+            self.assertEqual(metadata["statistic_id"], expected_id)
+            self.assertEqual(metadata["source"], source)
+            self.assertEqual([row["state"] for row in rows], [20, 35])
+
+        with patch.object(
+            websocket_api_module, "_HISTORY_SUPPORTS_EXTERNAL_STATISTICS", True
+        ):
+            url = urlsplit(_meter_payload(meter)["cumulative_history_url"])
+            self.assertEqual(parse_qs(url.query)["entity_id"], [meter.cumulative_statistic_id])
+
+        self.publish.reset_mock()
+        self.recorder.queue_task.reset_mock()
+        await meter.async_add_reading(1010, self.start)
+        self.assertEqual(float(self.hass.states.get(entity_id).state), 25)
+        (purge_call,) = self.recorder.queue_task.call_args_list
+        self.assertIsInstance(purge_call.args[0], PurgeEntitiesTask)
+        for call in self.publish.call_args_list[-2:]:
+            _, rows = call.args
+            self.assertEqual([row["state"] for row in rows], [10, 25])
+
+        self.publish.reset_mock()
+        self.recorder.queue_task.reset_mock()
+        await meter.async_delete_reading(self.start)
+        self.assertEqual(float(self.hass.states.get(entity_id).state), 15)
+        queued = [call.args[0] for call in self.recorder.queue_task.call_args_list]
+        self.assertEqual(
+            {task.statistic_id for task in queued if not isinstance(task, PurgeEntitiesTask)},
+            {meter.statistic_id, entity_id, meter.cumulative_statistic_id},
+        )
+        self.assertEqual(sum(isinstance(task, PurgeEntitiesTask) for task in queued), 1)
+        for call in self.publish.call_args_list[-2:]:
+            _, rows = call.args
+            self.assertEqual([row["state"] for row in rows], [15])
+
+    async def test_excluded_cumulative_sensor_only_writes_external_history(self) -> None:
+        """Keep the cumulative history link without managing or deleting excluded rows."""
+        meter, platform = await self._setup_sensor_platform(
+            "kWh", meter_type="electricity", legacy_cumulative=True, record_cumulative=False
+        )
+        registry = entity_registry.async_get(self.hass)
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, meter.cumulative_sensor_id)
+        await meter.async_add_reading(100, self.start)
+        await meter.async_add_reading(120, self.start + timedelta(hours=1))
+        await meter.async_add_reading(140, self.start + timedelta(hours=2))
+
+        self.publish.reset_mock()
+        registry.async_update_entity(entity_id, disabled_by=None)
+        await platform.async_add_entities([ManualEnergyMeteringSensor(meter, cumulative=True)])
+        self.recorder.async_clear_statistics.assert_called_once_with([meter.cumulative_statistic_id])
+        self.recorder.queue_task.assert_not_called()
+        metadata, rows = self.publish.call_args.args
+        self.assertEqual(metadata["statistic_id"], meter.cumulative_statistic_id)
+        self.assertEqual([row["state"] for row in rows], [20, 40])
+        with patch.object(websocket_api_module, "_HISTORY_SUPPORTS_EXTERNAL_STATISTICS", True):
+            self.assertIsNotNone(_meter_payload(meter)["cumulative_history_url"])
+
+        self.publish.reset_mock()
+        await meter.async_delete_reading(self.start + timedelta(hours=2))
+        self.assertEqual(
+            {call.args[0].statistic_id for call in self.recorder.queue_task.call_args_list},
+            {meter.statistic_id, meter.cumulative_statistic_id},
+        )
+
+    async def test_excluded_entity_keeps_its_legacy_dashboard_source(self) -> None:
+        """Keep the external statistics available when Recorder excludes the entity."""
+        self.recorder.entity_filter.return_value = False
+        meter, _ = await self._setup_sensor_platform("m³")
+        await meter.async_add_reading(100, self.start)
+        await meter.async_add_reading(104, self.start + timedelta(hours=1))
+
+        self.assertEqual(_meter_payload(meter)["energy_statistic_id"], meter.statistic_id)
+        self.recorder.queue_task.assert_not_called()
+        metadata, rows = self.publish.call_args.args
+        self.assertEqual(metadata["statistic_id"], meter.statistic_id)
+        self.assertEqual([row["sum"] for row in rows], [4])
 
     async def test_secondary_energy_units_keep_distinct_entity_ids(self) -> None:
         """Keep mega- and milliwatt-hours separate when toggled in sequence."""
@@ -663,6 +803,54 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [row["converted_value"] for row in payload["readings"]], [10.45, 0.0]
         )
+
+    async def test_history_link_covers_the_full_range_on_every_page(self) -> None:
+        """Use the primary statistic and include the final partial hour on every page."""
+        meter = self._meter("m³")
+        first = self.start + timedelta(minutes=30)
+        await meter.async_import_readings(
+            [
+                {"timestamp": first + timedelta(hours=index), "value": index}
+                for index in range(12)
+            ]
+        )
+        await meter.async_set_converted_statistics(True)
+
+        with patch.object(
+            websocket_api_module, "_HISTORY_SUPPORTS_EXTERNAL_STATISTICS", True
+        ):
+            for page in (1, 2):
+                with self.subTest(page=page):
+                    payload = _meter_payload(meter, requested_page=page)
+                    url = urlsplit(payload["statistics_history_url"])
+                    query = parse_qs(url.query)
+                    self.assertEqual(url.path, "/history")
+                    self.assertEqual(query["entity_id"], [meter.statistic_id])
+                    self.assertEqual(query["start_date"], [first.isoformat()])
+                    self.assertEqual(
+                        query["end_date"],
+                        [(self.start + timedelta(hours=12)).isoformat()],
+                    )
+
+    async def test_history_link_requires_two_readings_and_a_supported_version(self) -> None:
+        """Omit the link until the meter and Home Assistant can provide history."""
+        meter = self._meter("m³")
+        with patch.object(
+            websocket_api_module, "_HISTORY_SUPPORTS_EXTERNAL_STATISTICS", True
+        ):
+            self.assertIsNone(_meter_payload(meter)["statistics_history_url"])
+            await meter.async_add_reading(1, self.start)
+            self.assertIsNone(_meter_payload(meter)["statistics_history_url"])
+            end = self.start + timedelta(hours=1)
+            await meter.async_add_reading(2, end)
+            url = urlsplit(_meter_payload(meter)["statistics_history_url"])
+            query = parse_qs(url.query)
+            self.assertEqual(query["end_date"], [end.isoformat()])
+
+        with patch.object(
+            websocket_api_module, "_HISTORY_SUPPORTS_EXTERNAL_STATISTICS", False
+        ):
+            self.assertIsNone(_meter_payload(meter)["statistics_history_url"])
 
     async def test_unrepresentable_register_preserves_saved_reading(self) -> None:
         """Keep a reading accessible when its converted absolute value overflows."""

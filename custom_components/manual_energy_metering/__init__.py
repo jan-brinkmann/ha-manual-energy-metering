@@ -34,6 +34,8 @@ from .panel import async_register_readings_panel
 from .vision_http import VisionRecognitionView
 from .websocket_api import async_register_websocket_commands
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
 _LEGACY_METER_DISPLAY_UNIT = "meter_display_unit"
 _LEGACY_DEFAULT_PROMPT_HASHES = frozenset(
     {

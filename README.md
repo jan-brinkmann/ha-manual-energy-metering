@@ -198,16 +198,19 @@ the whole CSV. The integration stores readings in the meter's chosen unit.
 
 ## Energy Dashboard
 
-After at least two readings, a statistic bearing the meter name appears. Its ID
-has the form `manual_energy_metering:<internal_meter_id>`. The exact ID is shown
-on the meter's management page and is also available in the sensor entity
-`statistic_id` attribute.
+Use the meter sensor from the device page, such as `sensor.water_meter`, in
+**History** and under **Settings > Dashboards > Energy**. **Open consumption
+history** on the meter's management page opens History for the full reading
+period. History shows the calculated register at each hour's end, and the
+Energy Dashboard uses the hourly consumption from those same readings.
 
-Select this statistic under **Settings > Dashboards > Energy** as appropriate
-for grid consumption, gas consumption, or water consumption. For the
-retrospectively interpolated data, use the statistic with the
-`manual_energy_metering:` prefix instead of the `sensor.*` statistic that is
-automatically generated from the current sensor state.
+After an update, existing Energy Dashboard sources with a
+`manual_energy_metering:` ID are switched to the corresponding entity once
+its statistics are available. The integration continues to update the legacy
+IDs for existing references such as statistics cards. Dashboard references
+follow entity ID changes. If recording is disabled for an existing source, the
+dashboard returns to its legacy statistic and switches back once the entity's
+history is available again.
 
 Each secondary entity has a copyable statistic ID. Conversion between gas
 volume and energy uses the meter's calorific value and volume correction factor.
@@ -295,11 +298,9 @@ The `.storage` directory is hidden and belongs to the internal data storage of
 Home Assistant. During normal use, this file does not need to and should not be
 opened or edited manually.
 
-The normal Home Assistant state history of a sensor entity cannot be backdated.
-It therefore shows when a reading was entered into Home Assistant. This does not
-mean that the actual reading time has been lost. Retrospective charts and the
-Energy Dashboard use the separate interpolated long-term statistic
-`manual_energy_metering:*`.
+The meter builds its History graph and Energy Dashboard statistics from the
+saved reading times. For these entities, the integration replaces the
+automatically recorded state history with the calculated hourly curve.
 
 ## Examples
 

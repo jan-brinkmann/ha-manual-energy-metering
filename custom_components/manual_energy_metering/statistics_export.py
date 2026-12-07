@@ -118,12 +118,13 @@ def _loaded_manual_meters(
 
 
 def _manual_meter_item(meter: ManualEnergyMetering) -> dict[str, Any]:
-    """Describe a manual meter's entered readings and compatible CSV units."""
+    """Describe a manual meter's readings, History source, and CSV units."""
     readings = meter.readings
     first = readings[0] if readings else None
     last = readings[-1] if readings else None
     return {
         "statistic_id": meter.statistic_id,
+        "energy_statistic_id": meter.energy_statistic_id(meter.unit),
         "name": meter.name,
         "source": DOMAIN,
         "source_unit": meter.unit,

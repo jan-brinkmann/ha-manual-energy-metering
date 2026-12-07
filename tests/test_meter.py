@@ -852,6 +852,62 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIsNone(_meter_payload(meter)["statistics_history_url"])
 
+    async def test_export_picker_links_each_meter_to_its_history(self) -> None:
+        """Return individual ranges for manual meters and recorded statistics."""
+        meter = self._meter("kWh", meter_type="electricity")
+        first_reading = self.start + timedelta(minutes=15)
+        last_reading = self.start + timedelta(hours=2, minutes=30)
+        await meter.async_add_reading(10, first_reading)
+        await meter.async_add_reading(20, last_reading)
+        first_hour_end = self.start + timedelta(days=1, hours=1)
+        last_hour_end = first_hour_end + timedelta(days=2)
+        hourly = [
+            {
+                "statistic_id": statistic_id,
+                "export_mode": "statistics",
+                "first_reading": {"timestamp": first_hour_end.isoformat(), "value": 1},
+                "last_reading": {"timestamp": end.isoformat(), "value": value},
+            }
+            for statistic_id, end, value in (
+                ("sensor.other_meter", last_hour_end, 2),
+                ("other:single_hour", first_hour_end, 1),
+            )
+        ]
+        connection = Mock(user=SimpleNamespace(is_admin=True))
+        with (
+            patch.object(meter, "energy_statistic_id", return_value="sensor.manual"),
+            patch.object(
+                websocket_api_module, "async_list_exportable_statistics"
+            ) as list_items,
+            patch.object(
+                websocket_api_module, "_HISTORY_SUPPORTS_EXTERNAL_STATISTICS", True
+            ),
+        ):
+            list_items.return_value = [
+                statistics_export._manual_meter_item(meter),
+                *hourly,
+            ]
+            websocket_api_module.websocket_list_export_statistics(
+                self.hass, connection, {"id": 1}
+            )
+            await self.hass.async_block_till_done(wait_background_tasks=True)
+
+        connection.send_result.assert_called_once()
+        _, payload = connection.send_result.call_args.args
+        expected = (
+            ("sensor.manual", first_reading, self.start + timedelta(hours=3)),
+            ("sensor.other_meter", first_hour_end, last_hour_end),
+            ("other:single_hour", self.start + timedelta(days=1), first_hour_end),
+        )
+        for item, (statistic_id, start, end) in zip(payload, expected, strict=True):
+            with self.subTest(statistic_id=statistic_id):
+                url = urlsplit(item["statistics_history_url"])
+                self.assertEqual(url.path, "/history")
+                query = parse_qs(url.query)
+                self.assertEqual(query["entity_id"], [statistic_id])
+                self.assertEqual(query["start_date"], [start.isoformat()])
+                self.assertEqual(query["end_date"], [end.isoformat()])
+
     async def test_unrepresentable_register_preserves_saved_reading(self) -> None:
         """Keep a reading accessible when its converted absolute value overflows."""
         meter = self._meter("m³")

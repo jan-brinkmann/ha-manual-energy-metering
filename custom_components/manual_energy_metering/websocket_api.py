@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
@@ -40,7 +40,7 @@ from .csv_transfer import (
     export_meter_csv,
     export_statistics_csv,
 )
-from .interpolation import ONE_HOUR, Reading, hourly_consumption, paginate_readings
+from .interpolation import ONE_HOUR, hourly_consumption, paginate_readings
 from .meter import ManualEnergyMetering, ReadingError
 from .statistics_export import (
     async_export_statistic,
@@ -98,23 +98,25 @@ def _meter_for_message(
 
 
 def _statistics_history_url(
-    statistic_id: str, readings: tuple[Reading, ...]
+    statistic_id: str, start: datetime | None, last: datetime | None
 ) -> str | None:
-    """Link to History for a statistic with at least two chronological readings."""
-    if len(readings) < 2 or (
-        ":" in statistic_id and not _HISTORY_SUPPORTS_EXTERNAL_STATISTICS
+    """Link to History for a supported statistic and include its final hourly point."""
+    if (
+        start is None
+        or last is None
+        or start >= last
+        or (":" in statistic_id and not _HISTORY_SUPPORTS_EXTERNAL_STATISTICS)
     ):
         return None
 
-    last_reading = readings[-1].timestamp
-    end = last_reading.replace(minute=0, second=0, microsecond=0)
-    if end < last_reading:
+    end = last.replace(minute=0, second=0, microsecond=0)
+    if end < last:
         # History places each hourly statistic at the end of its hour.
         end += ONE_HOUR
     params = urlencode(
         {
             "entity_id": statistic_id,
-            "start_date": readings[0].timestamp.isoformat(),
+            "start_date": start.isoformat(),
             "end_date": end.isoformat(),
             "back": "1",
         }
@@ -122,11 +124,30 @@ def _statistics_history_url(
     return f"/history?{params}"
 
 
+def _export_statistics_history_url(item: dict[str, Any]) -> str | None:
+    """Link to the export source's readings or hourly statistics in History."""
+    first_reading = item["first_reading"]
+    last_reading = item["last_reading"]
+    if first_reading is None or last_reading is None:
+        return None
+
+    start = datetime.fromisoformat(first_reading["timestamp"])
+    last = datetime.fromisoformat(last_reading["timestamp"])
+    if item["export_mode"] == "statistics" and start == last:
+        # A single hourly value is plotted at the end of its interval.
+        start -= ONE_HOUR
+    return _statistics_history_url(
+        item.get("energy_statistic_id", item[ATTR_STATISTIC_ID]), start, last
+    )
+
+
 def _meter_payload(
     meter: ManualEnergyMetering, requested_page: int | None = None
 ) -> dict[str, Any]:
     """Serialize a reading page, secondary registers, and available history links."""
     all_readings = meter.readings
+    first_timestamp = all_readings[0].timestamp if all_readings else None
+    last_timestamp = all_readings[-1].timestamp if all_readings else None
     readings, page, page_count = paginate_readings(all_readings, requested_page)
     converted_unit = meter.converted_statistics_unit
     secondary_units = meter.secondary_units
@@ -151,10 +172,12 @@ def _meter_payload(
         ATTR_STATISTIC_ID: meter.statistic_id,
         "energy_statistic_id": energy_statistic_id,
         "statistics_history_url": _statistics_history_url(
-            energy_statistic_id, all_readings
+            energy_statistic_id, first_timestamp, last_timestamp
         ),
         "cumulative_history_url": (
-            _statistics_history_url(meter.cumulative_statistic_id, all_readings)
+            _statistics_history_url(
+                meter.cumulative_statistic_id, first_timestamp, last_timestamp
+            )
             if meter.cumulative_entity_id is not None
             else None
         ),
@@ -420,10 +443,11 @@ async def websocket_list_export_statistics(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return compatible long-term statistics for the export picker."""
-    connection.send_result(
-        msg["id"], await async_list_exportable_statistics(hass)
-    )
+    """Return exportable readings and statistics with their available History links."""
+    items = await async_list_exportable_statistics(hass)
+    for item in items:
+        item["statistics_history_url"] = _export_statistics_history_url(item)
+    connection.send_result(msg["id"], items)
 
 
 @websocket_api.require_admin

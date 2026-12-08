@@ -1,5 +1,12 @@
 {
   "title": "Manuelle Energiemessung",
+  "entity": {
+    "sensor": {
+      "cumulative_consumption": {
+        "name": "Kumulierter Verbrauch"
+      }
+    }
+  },
   "config": {
     "step": {
       "user": {

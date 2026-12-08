@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from functools import partial
 from itertools import batched
 from typing import Any
 
+from homeassistant.components.energy.data import async_get_manager
+from homeassistant.components.recorder.const import DOMAIN as RECORDER_DOMAIN
 from homeassistant.components.recorder.db_schema import Statistics
 from homeassistant.components.recorder.models import (
     StatisticData,
@@ -19,10 +21,12 @@ from homeassistant.components.recorder.models import (
     StatisticMetaData,
 )
 from homeassistant.components.recorder.statistics import async_list_statistic_ids
-from homeassistant.components.recorder.tasks import RecorderTask
+from homeassistant.components.recorder.tasks import PurgeEntitiesTask, RecorderTask
 from homeassistant.components.recorder.util import get_instance, session_scope
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import HomeAssistant, callback, valid_entity_id
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -46,6 +50,8 @@ from .csv_transfer import (
     csv_unit_options,
     meter_unit_class,
 )
+from .energy_migration import energy_source_update
+from .entity_statistics import ManageEntityStatistics, ReplaceEntityStatistics
 from .interpolation import (
     DEFAULT_STATISTICS_ABS_TOLERANCE,
     DuplicateTimestampError,
@@ -72,15 +78,26 @@ class _StatisticsBatch:
     metadata: StatisticMetaData
     hours: tuple[HourlyConsumption, ...]
     factor: float | None
+    state_baseline: float | None = None
 
     def __iter__(self) -> Iterator[StatisticData]:
-        """Yield recorder rows, leaving unrepresentable secondary hours blank."""
+        """Yield dashboard sums with hourly or register values for the History graph."""
         for hour in self.hours:
             if self.factor is not None:
-                state = hour.consumption * self.factor
                 total = hour.cumulative * self.factor
-                if math.isfinite(state) and math.isfinite(total):
-                    yield StatisticData(start=hour.start, state=state, sum=total)
+                state = (
+                    hour.consumption
+                    if self.state_baseline is None
+                    else hour.cumulative + self.state_baseline
+                ) * self.factor
+                if math.isfinite(total) and (
+                    math.isfinite(state) or self.state_baseline is not None
+                ):
+                    yield StatisticData(
+                        start=hour.start,
+                        state=state if math.isfinite(state) else None,
+                        sum=total,
+                    )
                     continue
             yield StatisticData(start=hour.start)
 
@@ -148,6 +165,12 @@ class ManualEnergyMetering:
         self._statistics_baseline: float | None = None
         self._statistics_excluded_hours: set[datetime] = set()
         self._statistics_import_source: str | None = None
+        self._history_entities: dict[str, str] = {}
+        self._ready_history_entities: dict[str, str] = {}
+        self._dashboard_entity_ids: dict[str, set[str]] = {}
+        self._cumulative_entity_id: str | None = None
+        self.recorded_cumulative_entity_id: str | None = None
+        self._cumulative_needs_rebuild = False
         self.available_secondary_units = csv_unit_options(
             self.meter_type,
             self.unit,
@@ -162,6 +185,21 @@ class ManualEnergyMetering:
     def statistic_id(self) -> str:
         """Return the external statistic ID exposed to the Energy Dashboard."""
         return f"{DOMAIN}:{self.meter_id}"
+
+    @property
+    def cumulative_sensor_id(self) -> str:
+        """Return the unique registry ID of the optional cumulative sensor."""
+        return f"{self.meter_id}_cumulative_consumption"
+
+    @property
+    def cumulative_statistic_id(self) -> str:
+        """Return the external history ID that uses only dated reading data."""
+        return f"{DOMAIN}:{self.cumulative_sensor_id}"
+
+    @property
+    def cumulative_entity_id(self) -> str | None:
+        """Return the enabled cumulative sensor that supplies the external link."""
+        return self._cumulative_entity_id
 
     @property
     def converted_statistic_id(self) -> str:
@@ -240,6 +278,11 @@ class ManualEnergyMetering:
         """Return the linearly interpolated reading at a timestamp."""
         return interpolate_ordered_value(self._readings, timestamp)
 
+    def cumulative_consumption_at(self, timestamp: datetime) -> float | None:
+        """Return consumption at the given time since the earliest stored reading."""
+        value = self.value_at(timestamp)
+        return None if value is None else value - self._readings[0].value
+
     def is_interpolating_at(self, timestamp: datetime) -> bool:
         """Return whether the timestamp lies between the first and last readings."""
         return bool(
@@ -315,6 +358,20 @@ class ManualEnergyMetering:
         self._statistics_import_source = (
             source.strip() if isinstance(source, str) and source.strip() else None
         )
+        saved_ids = stored.get("dashboard_entity_ids")
+        if isinstance(saved_ids, dict):
+            self._dashboard_entity_ids = {
+                unit: {
+                    entity_id
+                    for entity_id in entity_ids
+                    if isinstance(entity_id, str)
+                    and entity_id.startswith("sensor.")
+                    and valid_entity_id(entity_id)
+                }
+                for unit, entity_ids in saved_ids.items()
+                if unit in (self.unit, *self.available_secondary_units)
+                and isinstance(entity_ids, list)
+            }
         try:
             await self._async_restore_secondary_statistics(stored)
         except Exception:
@@ -433,6 +490,239 @@ class ManualEnergyMetering:
         """Let in-flight reading and option writes finish before a reload."""
         async with self._lock:
             return
+
+    def energy_statistic_id(self, unit: str) -> str:
+        """Prefer the entity's dated statistics after the recorder has backfilled them."""
+        return self._ready_history_entities.get(unit) or self._legacy_dashboard_id(unit)
+
+    def _legacy_dashboard_id(self, unit: str) -> str:
+        """Return the persistent external source for a register unit."""
+        return (
+            self.statistic_id if unit == self.unit else self.secondary_statistic_id(unit)
+        )
+
+    def _dashboard_source_entities(
+        self, unit: str, entity_id: str, previous_id: str | None
+    ) -> set[str]:
+        """Find known IDs that have not been reassigned to an unrelated sensor."""
+        registry = er.async_get(self.hass)
+        candidates = self._dashboard_entity_ids.get(unit, set()) | {entity_id}
+        if previous_id is not None:
+            candidates.add(previous_id)
+        return {
+            candidate
+            for candidate in candidates
+            if candidate == entity_id or registry.async_get(candidate) is None
+        }
+
+    async def async_migrate_dashboard_source(
+        self, unit: str, entity_id: str, previous_id: str | None
+    ) -> None:
+        """Remember IDs before switching dashboard preferences to an active entity."""
+        manager = await async_get_manager(self.hass)
+        legacy_id = self._legacy_dashboard_id(unit)
+        async with self._lock:
+            state = self.hass.states.get(entity_id)
+            if (
+                self._ready_history_entities.get(unit) != entity_id
+                or state is None
+                or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            ):
+                return
+            candidates = self._dashboard_source_entities(unit, entity_id, previous_id)
+            old_ids = (candidates - {entity_id}) | {legacy_id}
+            if not (
+                energy_source_update(manager.data, old_ids, entity_id)
+                or energy_source_update(manager.data, {entity_id}, legacy_id)
+            ):
+                return
+            known_ids = self._dashboard_entity_ids.get(unit, set())
+            if not candidates <= known_ids:
+                self._dashboard_entity_ids[unit] = known_ids | candidates
+                try:
+                    await self._async_store_state(
+                        self._readings,
+                        self._statistics_baseline,
+                        self._statistics_excluded_hours,
+                        self._statistics_import_source,
+                        self._secondary_statistics,
+                    )
+                except BaseException:
+                    self._dashboard_entity_ids[unit] = known_ids
+                    raise
+
+        # Preferences may have changed while the meter's ID mapping was saved.
+        if self._ready_history_entities.get(unit) == entity_id and (
+            update := energy_source_update(manager.data, old_ids, entity_id)
+        ):
+            await manager.async_update(update)
+
+    async def async_restore_dashboard_source(
+        self, unit: str, entity_id: str, previous_id: str | None = None
+    ) -> None:
+        """Restore the legacy dashboard source for a disabled or excluded entity."""
+        try:
+            manager = await async_get_manager(self.hass)
+            candidates = self._dashboard_source_entities(unit, entity_id, previous_id)
+            if update := energy_source_update(
+                manager.data, candidates, self._legacy_dashboard_id(unit)
+            ):
+                await manager.async_update(update)
+        except Exception:
+            _LOGGER.exception("Could not restore the dashboard source for %s", entity_id)
+
+    @callback
+    def async_attach_entity_history(self, unit: str, entity_id: str) -> bool:
+        """Take ownership of the sensor's statistics before its first state write."""
+        if not self._async_manage_entity_history(entity_id):
+            return False
+        self._history_entities[unit] = entity_id
+        return True
+
+    @callback
+    def _async_manage_entity_history(self, entity_id: str) -> bool:
+        """Suppress live-state compilation for a History sensor that Recorder includes."""
+        recorder = get_instance(self.hass)
+        if recorder.entity_filter is not None and not recorder.entity_filter(entity_id):
+            return False
+        recorder.queue_task(ManageEntityStatistics(entity_id, True))
+        return True
+
+    @callback
+    def async_detach_entity_history(self, unit: str, entity_id: str) -> None:
+        """Release the unloaded entity without interrupting its legacy statistic."""
+        if self._history_entities.get(unit) == entity_id:
+            self._history_entities.pop(unit)
+            self._ready_history_entities.pop(unit, None)
+        get_instance(self.hass).queue_task(ManageEntityStatistics(entity_id, False))
+
+    @callback
+    def async_clear_entity_history(self, entity_id: str) -> None:
+        """Clear the dated statistics of a deselected secondary sensor."""
+        get_instance(self.hass).async_clear_statistics([entity_id])
+
+    async def async_backfill_entity_history(self, unit: str, entity_id: str) -> bool:
+        """Rebuild the entity's dated history and report whether it is ready to use."""
+        completion = self.hass.loop.create_future()
+
+        @callback
+        def finish(success: bool) -> None:
+            """Resolve the recorder result unless the entity has been unloaded."""
+            if not completion.done():
+                completion.set_result(success)
+
+        async with self._lock:
+            batches = await self.hass.async_add_executor_job(
+                partial(self._build_secondary_statistics, allow_unavailable=True), (unit,)
+            )
+            if self._history_entities.get(unit) != entity_id:
+                return False
+            native_batches = tuple(
+                self._entity_statistics_batch(batch, entity_id) for batch in batches
+            )
+            get_instance(self.hass).queue_task(
+                ReplaceEntityStatistics(
+                    self._entity_statistics_metadata(unit, entity_id),
+                    self._statistics_metadata(unit)["statistic_id"],
+                    native_batches,
+                    finish,
+                )
+            )
+        if not await completion or self._history_entities.get(unit) != entity_id:
+            return False
+
+        self._ready_history_entities[unit] = entity_id
+        self.async_discard_state_history(entity_id, dt_util.utcnow())
+        return True
+
+    async def async_start_cumulative_history(self, entity_id: str) -> None:
+        """Rebuild the enabled sensor's history from the stored readings."""
+        async with self._lock:
+            hours = await self.hass.async_add_executor_job(
+                self._cumulative_hours,
+                self._readings,
+                self._statistics_excluded_hours,
+            )
+            self._cumulative_entity_id = entity_id
+            self.recorded_cumulative_entity_id = (
+                entity_id if self._async_manage_entity_history(entity_id) else None
+            )
+            self._async_clear_cumulative_history()
+            self._async_publish_cumulative_statistics(hours)
+            self._cumulative_needs_rebuild = False
+
+    @callback
+    def async_stop_cumulative_history(self) -> None:
+        """Stop publishing cumulative updates when the sensor unloads."""
+        if self.recorded_cumulative_entity_id is not None:
+            get_instance(self.hass).queue_task(
+                ManageEntityStatistics(self.recorded_cumulative_entity_id, False)
+            )
+        self.recorded_cumulative_entity_id = None
+        self._cumulative_entity_id = None
+
+    @callback
+    def async_discard_state_history(
+        self, entity_id: str, last_updated: datetime
+    ) -> None:
+        """Remove a meter's live changes so History can display its dated statistics."""
+        # Recorder commits the state change before running the targeted purge.
+        get_instance(self.hass).queue_task(
+            PurgeEntitiesTask(
+                (entity_id,).__contains__, last_updated + timedelta(microseconds=1)
+            )
+        )
+
+    @callback
+    def _async_clear_cumulative_history(self) -> None:
+        """Clear the external series and the entity series when it is recorded."""
+        statistic_ids = [self.cumulative_statistic_id]
+        if self.recorded_cumulative_entity_id is not None:
+            statistic_ids.append(self.recorded_cumulative_entity_id)
+        get_instance(self.hass).async_clear_statistics(statistic_ids)
+
+    @staticmethod
+    def _cumulative_hours(
+        readings: list[Reading],
+        excluded_hours: set[datetime],
+        previous: list[Reading] | None = None,
+    ) -> tuple[tuple[HourlyConsumption, ...], ...]:
+        """Build changed cumulative hours, rebuilding when the zero point changes."""
+        if previous and readings and previous[0].value == readings[0].value:
+            hours: Iterable[HourlyConsumption] = changed_hourly_statistics(
+                previous, readings, readings[0].value, absolute_tolerance=0.0
+            ).upsert
+        else:
+            hours = hourly_consumption(readings)
+        return tuple(
+            batched(
+                (hour for hour in hours if hour.start not in excluded_hours),
+                _STATISTICS_BATCH_SIZE,
+            )
+        )
+
+    @callback
+    def _async_publish_cumulative_statistics(
+        self, chunks: tuple[tuple[HourlyConsumption, ...], ...]
+    ) -> None:
+        """Queue matching statistics for the entity picker and the dated-only link."""
+        external_metadata = self._statistics_metadata(self.unit)
+        external_metadata["statistic_id"] = self.cumulative_statistic_id
+        external_metadata["name"] = f"{self.name} (cumulative consumption)"
+        sources = [external_metadata]
+        if (entity_id := self.recorded_cumulative_entity_id) is not None:
+            entity_metadata = external_metadata.copy()
+            entity_metadata.update(
+                statistic_id=entity_id, source=RECORDER_DOMAIN, name=None
+            )
+            sources.insert(0, entity_metadata)
+        self._async_publish_batches(
+            [
+                _StatisticsBatch(source, chunk, 1.0, state_baseline=0.0)
+                for chunk in chunks
+                for source in sources
+            ]
+        )
 
     def _build_secondary_statistics(
         self, units: tuple[str, ...], *, allow_unavailable: bool = False
@@ -570,7 +860,8 @@ class ManualEnergyMetering:
         imported_excluded_hours: set[datetime] | None = None,
         imported_statistics_source: str | None = None,
     ) -> None:
-        """Commit and publish the primary reading before updating secondary statistics."""
+        """Commit and publish the primary reading before updating optional statistics."""
+        previous = self._readings
         baseline = self._statistics_baseline
         if len(self._readings) < 2:
             baseline = updated[0].value if updated else None
@@ -602,11 +893,36 @@ class ManualEnergyMetering:
 
         self._async_delete_statistics_rows(self.statistic_id, delete_starts)
         self._async_publish_batches(batches)
+        self._async_update_entity_statistics(self.unit, batches, delete_starts)
         for listener in tuple(self._listeners):
             try:
                 listener()
             except Exception:
                 _LOGGER.exception("Could not notify a reading listener for %s", self.name)
+
+        if self.cumulative_entity_id is not None:
+            try:
+                rebuild = self._cumulative_needs_rebuild
+                cumulative = await self.hass.async_add_executor_job(
+                    self._cumulative_hours,
+                    updated,
+                    excluded_hours,
+                    None if rebuild else previous,
+                )
+                if self.cumulative_entity_id is not None:
+                    if rebuild:
+                        self._async_clear_cumulative_history()
+                    else:
+                        if (entity_id := self.recorded_cumulative_entity_id) is not None:
+                            self._async_delete_statistics_rows(entity_id, delete_starts)
+                        self._async_delete_statistics_rows(
+                            self.cumulative_statistic_id, delete_starts
+                        )
+                    self._async_publish_cumulative_statistics(cumulative)
+                    self._cumulative_needs_rebuild = False
+            except Exception:
+                self._cumulative_needs_rebuild = True
+                _LOGGER.exception("Could not update cumulative statistics for %s", self.name)
 
         units = self.secondary_units
         if units and (batches or delete_starts):
@@ -621,6 +937,16 @@ class ManualEnergyMetering:
                         self.secondary_statistic_id(unit), delete_starts
                     )
                 self._async_publish_batches(converted)
+                for unit in units:
+                    self._async_update_entity_statistics(
+                        unit,
+                        [
+                            batch
+                            for batch in converted
+                            if batch.metadata["unit_of_measurement"] == unit
+                        ],
+                        delete_starts,
+                    )
             except Exception:
                 _LOGGER.exception("Could not update secondary statistics for %s", self.name)
 
@@ -678,6 +1004,10 @@ class ManualEnergyMetering:
             ],
             "statistics_import_source": import_source,
             "secondary_statistics": secondary_statistics,
+            "dashboard_entity_ids": {
+                unit: sorted(entity_ids)
+                for unit, entity_ids in self._dashboard_entity_ids.items()
+            },
         }
         if self.gas_conversion is not None:
             data["gas_conversion"] = self.gas_conversion.as_input()
@@ -756,6 +1086,39 @@ class ManualEnergyMetering:
             # Our metadata and UTC hour starts are generated by the integration.
             for batch in batches:
                 recorder.async_import_statistics(batch.metadata, batch, Statistics)
+
+    @callback
+    def _async_update_entity_statistics(
+        self,
+        unit: str,
+        batches: list[_StatisticsBatch],
+        delete_starts: tuple[datetime, ...],
+    ) -> None:
+        """Keep the entity and its legacy dashboard source aligned on reading edits."""
+        if (entity_id := self._history_entities.get(unit)) is None:
+            return
+        self._async_delete_statistics_rows(entity_id, delete_starts)
+        self._async_publish_batches(
+            [self._entity_statistics_batch(batch, entity_id) for batch in batches]
+        )
+
+    def _entity_statistics_batch(
+        self, batch: _StatisticsBatch, entity_id: str
+    ) -> _StatisticsBatch:
+        """Use the absolute register for History and the same sums as the dashboard."""
+        return replace(
+            batch,
+            metadata=self._entity_statistics_metadata(
+                batch.metadata["unit_of_measurement"], entity_id
+            ),
+            state_baseline=self.statistics_baseline,
+        )
+
+    def _entity_statistics_metadata(self, unit: str, entity_id: str) -> StatisticMetaData:
+        """Describe a meter's dated statistics as recorder-owned sensor statistics."""
+        metadata = self._statistics_metadata(unit)
+        metadata.update(statistic_id=entity_id, source=RECORDER_DOMAIN)
+        return metadata
 
     def _statistics_metadata(self, unit: str) -> StatisticMetaData:
         """Describe the primary or a secondary statistic for the Energy Dashboard."""

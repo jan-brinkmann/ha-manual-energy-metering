@@ -25,9 +25,11 @@ const TRANSLATIONS = {
     fallbackTitle: "Meter readings",
     description:
       "Add, edit, delete, and browse this meter's readings. Readings can also be entered between two existing readings. After a reading is added, edited, or deleted, the interpolation is adjusted accordingly.",
-    primaryEntity: "Primary entity ({unit})",
+    consumptionStatistic: "Consumption statistic ({unit})",
     secondaryEntities: "Secondary entities",
     energyStatistic: "Energy Dashboard statistic",
+    openConsumptionHistory: "Open consumption history",
+    openCumulativeHistory: "Open cumulative consumption history",
     newReading: "Add a new meter reading",
     editReading: "Edit meter reading",
     dateTime: "Reading date and time",
@@ -163,9 +165,11 @@ const TRANSLATIONS = {
     fallbackTitle: "Zählerstände",
     description:
       "Hier kannst du die Zählerstände dieses Zählers eintragen, bearbeiten, löschen und ansehen. Zählerstände können auch zwischen zwei vorhandenen Zählerständen eingetragen werden. Nach dem Eintragen, Bearbeiten oder Löschen eines Zählerstands wird die Interpolation entsprechend angepasst.",
-    primaryEntity: "Primäre Entität ({unit})",
+    consumptionStatistic: "Verbrauchsstatistik ({unit})",
     secondaryEntities: "Sekundäre Entitäten",
     energyStatistic: "Statistik für das Energy Dashboard",
+    openConsumptionHistory: "Verbrauchsverlauf öffnen",
+    openCumulativeHistory: "Kumulierten Verbrauch öffnen",
     newReading: "Neuen Zählerstand eintragen",
     editReading: "Zählerstand bearbeiten",
     dateTime: "Ablesedatum und Uhrzeit",
@@ -984,17 +988,19 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render one page of selectable statistics.
+   * Render one page of selectable statistics with links to available history.
    *
    * @param {object[]} statistics Statistic descriptors on the current page.
    * @returns {string} Statistic-list HTML.
    */
   _renderStatisticsList(statistics) {
+    const t = this._t;
     if (!statistics.length) {
       return `<div class="statistics-empty">${this._escape(
-        this._t.statisticsNoMatches
+        t.statisticsNoMatches
       )}</div>`;
     }
+    const historyAvailable = this._hass?.panels?.history;
     return `
       <div
         class="statistics-list"
@@ -1005,46 +1011,58 @@ class ManualEnergyMeteringPanel extends HTMLElement {
           .map((item) => {
             const selected =
               item.statistic_id === this._selectedStatisticId;
-            return `<button
-              class="statistics-option${selected ? " selected" : ""}"
-              type="button"
-              role="radio"
-              aria-checked="${selected}"
-              data-statistic-id="${this._escapeAttribute(item.statistic_id)}"
-              ${this._busy ? "disabled" : ""}
-            >
-              <span class="statistics-option-name">${this._escape(
-                item.name
-              )}</span>
-              <code>${this._escape(item.statistic_id)}</code>
-              <span class="statistics-reading-count">${this._escape(
-                this._formatStatisticsReadingCount(item.reading_count)
-              )}</span>
-              <span class="statistics-reading-grid">
-                <span class="statistics-reading">
-                  <span class="statistics-reading-label">${this._escape(
-                    this._t.statisticsFirstReading
-                  )}</span>
-                  <span>${this._escape(
-                    this._formatStatisticsReading(
-                      item.first_reading,
-                      item.source_unit
-                    )
-                  )}</span>
+            const historyUrl = historyAvailable && item.statistics_history_url;
+            return `<div class="statistics-row">
+              <button
+                class="statistics-option${selected ? " selected" : ""}"
+                type="button"
+                role="radio"
+                aria-checked="${selected}"
+                data-statistic-id="${this._escapeAttribute(item.statistic_id)}"
+                ${this._busy ? "disabled" : ""}
+              >
+                <span class="statistics-option-name">${this._escape(
+                  item.name
+                )}</span>
+                <code>${this._escape(item.statistic_id)}</code>
+                <span class="statistics-reading-count">${this._escape(
+                  this._formatStatisticsReadingCount(item.reading_count)
+                )}</span>
+                <span class="statistics-reading-grid">
+                  <span class="statistics-reading">
+                    <span class="statistics-reading-label">${this._escape(
+                      t.statisticsFirstReading
+                    )}</span>
+                    <span>${this._escape(
+                      this._formatStatisticsReading(
+                        item.first_reading,
+                        item.source_unit
+                      )
+                    )}</span>
+                  </span>
+                  <span class="statistics-reading">
+                    <span class="statistics-reading-label">${this._escape(
+                      t.statisticsLastReading
+                    )}</span>
+                    <span>${this._escape(
+                      this._formatStatisticsReading(
+                        item.last_reading,
+                        item.source_unit
+                      )
+                    )}</span>
+                  </span>
                 </span>
-                <span class="statistics-reading">
-                  <span class="statistics-reading-label">${this._escape(
-                    this._t.statisticsLastReading
-                  )}</span>
-                  <span>${this._escape(
-                    this._formatStatisticsReading(
-                      item.last_reading,
-                      item.source_unit
-                    )
-                  )}</span>
-                </span>
-              </span>
-            </button>`;
+              </button>
+              ${historyUrl
+                ? `<a
+                    class="statistics-history-link"
+                    href="${this._escapeAttribute(historyUrl)}"
+                    aria-label="${this._escapeAttribute(
+                      `${t.openConsumptionHistory} – ${item.name}`
+                    )}"
+                  >${this._escape(t.openConsumptionHistory)}</a>`
+                : ""}
+            </div>`;
           })
           .join("")}
       </div>
@@ -2526,7 +2544,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render statistic references and the secondary unit selection.
+   * Render statistics, available history links, and the secondary unit selection.
    *
    * @returns {string} Reference HTML or an empty string.
    */
@@ -2535,7 +2553,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       return "";
     }
     const t = this._t;
-    const statistics = this._data.secondary_statistics || {};
+    const historyUrl =
+      this._hass?.panels?.history && this._data.statistics_history_url;
+    const cumulativeUrl =
+      this._hass?.panels?.history && this._data.cumulative_history_url;
+    const statistic = this._data.energy_statistic_id || this._data.statistic_id;
+    const statistics = this._data.secondary_energy_statistics
+      || this._data.secondary_statistics || {};
     const units = (this._data.available_units || []).filter(
       (unit) => unit !== this._data.unit
     );
@@ -2543,8 +2567,14 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       ?? Boolean(Object.keys(statistics).length);
     return `
       <div class="statistic-reference">
-        <span>${this._escape(t.primaryEntity.replace("{unit}", this._data.unit))}</span>
-        <code title="${this._escapeAttribute(t.energyStatistic)}">${this._escape(this._data.statistic_id)}</code>
+        <span>${this._escape(t.consumptionStatistic.replace("{unit}", this._data.unit))}</span>
+        <code title="${this._escapeAttribute(t.energyStatistic)}">${this._escape(statistic)}</code>
+        ${historyUrl
+          ? `<a href="${this._escapeAttribute(historyUrl)}">${this._escape(t.openConsumptionHistory)}</a>`
+          : ""}
+        ${cumulativeUrl
+          ? `<a href="${this._escapeAttribute(cumulativeUrl)}">${this._escape(t.openCumulativeHistory)}</a>`
+          : ""}
       </div>
       ${units.length ? `
         <details class="secondary-entities" ${open ? "open" : ""}>
@@ -2680,6 +2710,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       }
       .statistic-reference span {
         color: var(--secondary-text-color);
+      }
+      .statistic-reference a, .statistics-history-link {
+        color: var(--link-text-color, var(--primary-color));
       }
       .statistic-reference code {
         max-width: 100%;
@@ -2829,6 +2862,8 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         border-radius: 11px;
         background: var(--card-background-color);
       }
+      .statistics-row { border-bottom: 1px solid var(--divider-color); }
+      .statistics-row:last-child { border-bottom: 0; }
       .statistics-option {
         position: relative;
         display: grid;
@@ -2839,7 +2874,6 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         min-height: 62px;
         margin: 0;
         padding: 10px 13px;
-        border-bottom: 1px solid var(--divider-color);
         border-radius: 0;
         color: var(--primary-text-color);
         background: transparent;
@@ -2855,7 +2889,6 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         width: 4px;
         background: transparent;
       }
-      .statistics-option:last-child { border-bottom: 0; }
       .statistics-option:hover {
         background: var(--secondary-background-color);
       }
@@ -2903,6 +2936,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         font-size: 0.7rem;
         font-weight: 750;
         letter-spacing: 0.025em;
+      }
+      .statistics-history-link {
+        display: inline-flex;
+        align-items: center;
+        min-height: 24px;
+        margin: 0 13px 8px;
+        font-size: 0.8rem;
       }
       .statistics-empty {
         padding: 28px 16px;

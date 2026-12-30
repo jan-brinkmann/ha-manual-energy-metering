@@ -18,12 +18,18 @@ from homeassistant.components.recorder.db_schema import (
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
 from homeassistant.components.recorder.tasks import RecorderTask
 from homeassistant.components.recorder.util import session_scope
+from homeassistant.const import STATE_UNKNOWN
 from sqlalchemy import delete, insert, select, update
 
 from .fuel import FuelGap, FuelReading
 from .interpolation import ONE_HOUR, Reading, interpolate_ordered_value
 
 type _Series = tuple[Reading | FuelGap, ...]
+
+
+def first_known_value(points: _Series) -> float | None:
+    """Find the register baseline after any leading gaps."""
+    return next((point.value for point in points if point.value is not None), None)
 
 
 def _hour(point: datetime) -> datetime:
@@ -110,7 +116,11 @@ class FuelStatistics(RecorderTask):
             if (
                 self.previous is None
                 or entity_id not in existing
-                or (self.baseline is not None and self.previous[:1] != self.points[:1])
+                or (
+                    self.baseline is not None
+                    and first_known_value(self.previous)
+                    != first_known_value(self.points)
+                )
             ):
                 session.execute(
                     delete(Statistics).where(Statistics.metadata_id == metadata_id)
@@ -184,7 +194,7 @@ class FuelTypeHistory(RecorderTask):
                     States(
                         metadata_id=metadata_id,
                         attributes_id=rows[0].attributes_id,
-                        state=reading.fuel_type,
+                        state=reading.fuel_type or STATE_UNKNOWN,
                         last_updated_ts=timestamp,
                         last_changed_ts=timestamp,
                     )

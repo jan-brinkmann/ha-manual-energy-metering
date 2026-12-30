@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import math
 from operator import attrgetter
-from typing import TypeVar
+from typing import ClassVar, Generic, TypeVar
 
 ONE_HOUR = timedelta(hours=1)
 LATEST_READINGS_PAGE_SIZE = 10
@@ -20,15 +20,19 @@ class DuplicateTimestampError(ValueError):
     """Raised when moving a reading onto another existing reading."""
 
 
+_ValueT = TypeVar("_ValueT", bound=float | None)
+
+
 @dataclass(frozen=True, slots=True)
-class Reading:
-    """A meter reading at an exact point in time."""
+class Reading(Generic[_ValueT]):
+    """A timestamped reading, with optional values for vehicle odometer gaps."""
 
+    allow_missing: ClassVar[bool] = False
     timestamp: datetime
-    value: float
+    value: _ValueT
 
 
-_ReadingT = TypeVar("_ReadingT", bound=Reading)
+_ReadingT = TypeVar("_ReadingT", bound=Reading[float | None])
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,25 +60,34 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def validate_readings(readings: Iterable[_ReadingT]) -> list[_ReadingT]:
-    """Sort and validate readings, preserving additional fields of reading subclasses."""
+    """Sort readings and check monotonicity across all known register values."""
     ordered = sorted(
         (
-            replace(reading, timestamp=_as_utc(reading.timestamp), value=float(reading.value))
+            replace(
+                reading,
+                timestamp=_as_utc(reading.timestamp),
+                value=float(reading.value) if reading.value is not None else None,
+            )
             for reading in readings
         ),
         key=lambda reading: reading.timestamp,
     )
 
-    previous: Reading | None = None
+    previous_timestamp = None
+    previous_value = None
     for reading in ordered:
+        if reading.timestamp == previous_timestamp:
+            raise ValueError("Only one reading is allowed per timestamp")
+        previous_timestamp = reading.timestamp
+        if reading.value is None:
+            if not reading.allow_missing:
+                raise ValueError("A meter reading is required")
+            continue
         if not math.isfinite(reading.value) or reading.value < 0:
             raise ValueError("Meter readings must be finite and non-negative")
-        if previous is not None:
-            if reading.timestamp == previous.timestamp:
-                raise ValueError("Only one reading is allowed per timestamp")
-            if reading.value < previous.value:
-                raise ValueError("Meter readings must not decrease")
-        previous = reading
+        if previous_value is not None and reading.value < previous_value:
+            raise ValueError("Meter readings must not decrease")
+        previous_value = reading.value
 
     return ordered
 

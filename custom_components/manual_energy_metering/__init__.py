@@ -67,11 +67,11 @@ ADD_REFUELING_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_CONFIG_ENTRY_ID): cv.string,
         vol.Required(ATTR_TIMESTAMP): cv.datetime,
-        vol.Required("odometer"): vol.Coerce(float),
+        vol.Optional("odometer"): vol.Coerce(float),
         vol.Optional("trip_distance"): vol.Coerce(float),
         vol.Required("liters"): vol.Coerce(float),
-        vol.Required("amount"): vol.Coerce(float),
-        vol.Required("fuel_type"): cv.string,
+        vol.Optional("amount"): vol.Coerce(float),
+        vol.Optional("fuel_type"): cv.string,
     }
 )
 
@@ -119,7 +119,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             if not isinstance(meter, FuelMeter):
                 raise ReadingError("invalid_refueling", "Select a vehicle")
             await meter.async_add_reading(
-                call.data["odometer"],
+                call.data.get("odometer"),
                 call.data[ATTR_TIMESTAMP],
                 fields={key: call.data[key] for key in FUEL_FIELDS if key in call.data},
             )

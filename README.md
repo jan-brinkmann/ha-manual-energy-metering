@@ -187,15 +187,15 @@ Use the vehicle's gear icon to add, edit or delete refuelings. To enter a
 refueling on your dashboard, select the vehicle's odometer in the
 **Manual Energy Metering** card.
 
-Enter the date, time, odometer reading, liters added, receipt total in euros
-and cents, and fuel type. Choose a grade such as Super E5, Super E10,
-Super Plus or Diesel, or enter your own.
+Enter the date, time, trip distance and liters added. If the previous entry
+has an odometer reading, you can enter the current reading to calculate the
+trip distance. Manually entered distances take precedence. Inserting, editing
+or deleting a refueling recalculates automatic distances. Consumption and cost
+per 100 km require a positive distance.
 
-The trip distance is optional. Leave it blank to use the difference from the
-previous odometer reading. Inserting, editing or deleting a refueling
-recalculates automatic distances. Manually entered distances take precedence.
-The first refueling has no distance or consumption value unless you enter a
-trip distance. Consumption and cost per 100 km require a positive distance.
+The odometer, fuel type and receipt total in euros and cents are optional.
+If the amount is missing, the price per liter, cost per 100 km, total cost
+and both cost averages are blank for that refueling.
 
 For a trip of 500 km with 40 L costing €68.40, the table shows **8 L/100 km**
 (`40 ÷ 500 × 100`), **€1.71/L** (`68.40 ÷ 40`) and **€13.68/100 km**
@@ -212,15 +212,16 @@ adds the new sensors to existing vehicles and builds their full history
 from the saved refuelings.
 
 Total distance adds up the entered and calculated trip distances from the
-first refueling onward. All receipts contribute to total fuel volume and cost.
+first refueling onward. All receipts contribute to total fuel volume.
+Total cost includes the known amounts.
 The average consumption uses only refuelings with a positive trip distance.
 The integration divides their combined liters by their combined distance and
 multiplies by 100. For 10 L over 100 km and 20 L over 400 km, the weighted
 average is **6 L/100 km** (`30 ÷ 500 × 100`).
 
-The average price per liter is the total cost divided by the total fuel
-volume. For the average cost per 100 km, the integration uses only receipts
-with a positive trip distance. It divides their combined cost by their
+The average price per liter is the total cost divided by the fuel volume
+for receipts with a known amount. For the average cost per 100 km, the integration
+uses receipts with a known amount and a positive trip distance. It divides their combined cost by their
 combined distance and multiplies by 100.
 
 The integration calculates running totals and averages at each refueling
@@ -232,14 +233,17 @@ The management table shows every refueling with its exact timestamp and
 calculated values.
 
 For automations, use `manual_energy_metering.add_refueling` with
-`config_entry_id`, `timestamp`, `odometer`, `liters`, `amount`, `fuel_type`
-and optional `trip_distance`. Adding a refueling at the same timestamp
+`config_entry_id`, `timestamp`, `liters` and `trip_distance`. If the previous entry
+has an odometer reading, you can supply `odometer` in place of `trip_distance`.
+`amount` and `fuel_type` are optional. Adding a refueling at the same timestamp
 replaces the previous entry. Use `manual_energy_metering.delete_reading`
 with the stored timestamp to remove it.
 
 ### Import refuelings from CSV
 
-In the **Import refuelings** step, select a semicolon-separated UTF-8 file.
+Choose **Import refuelings** when creating a vehicle. For an existing vehicle,
+open the integration under **Settings → Devices & services** and select
+**Reconfigure** for the vehicle. Select a semicolon-separated UTF-8 file.
 Use a decimal comma or point and enter the costs in EUR. The file may contain
 additional columns.
 
@@ -249,9 +253,10 @@ Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff
 03.02.2010;1000;;;;EUR;3;7
 ```
 
-The import reads the date (`Datum`, `DD.MM.YYYY`), odometer (`Km-Stand`),
-trip distance (`Teil-Km`), fuel volume (`Spritmenge`), cost (`Kosten`),
-currency (`Währung`), refueling type (`Tankart`) and fuel code (`Kraftstoff`).
+The CSV requires the date (`Datum`, `DD.MM.YYYY`), fuel volume (`Spritmenge`)
+and at least one of the odometer (`Km-Stand`) and trip distance (`Teil-Km`)
+columns. Cost (`Kosten`), currency (`Währung`), refueling type (`Tankart`)
+and fuel code (`Kraftstoff`) are optional.
 You can also use `Tachostand`, `Distanz` and `Gesamtkosten` for the odometer,
 distance and cost. The integration calculates missing distances from the
 odometer and derives consumption and price per liter from the receipts.
@@ -261,10 +266,15 @@ refueling (`3`) without a volume or cost supplies the starting odometer reading.
 The import skips invalidated entries (`0`). For example, fuel codes `7` and
 `20` represent Super and E10.
 
-The file contains dates only. The first entry on each date receives a timestamp
-of noon in Home Assistant's time zone. Further entries on the same day follow
-one minute apart in odometer order. If an import fails, correct the file and
-upload it again.
+The import matches refuelings by local date, liters and odometer reading.
+If an odometer reading is missing, it compares trip distances. A match keeps
+the stored time and existing inputs, fills missing details such as the receipt
+total and recalculates sensor values. The result shows the number of entries
+added, updated and left unchanged.
+
+New entries receive timestamps in Home Assistant's time zone at one-minute
+intervals starting at noon, adjusted to preserve odometer order. If an import
+fails, correct the file and upload it again.
 
 ### Convert gas volume and energy
 

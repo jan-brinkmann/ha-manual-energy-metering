@@ -135,7 +135,7 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             meter = self.entry.runtime_data
             await meter.async_add_reading(
                 100, datetime(2026, 1, 1, tzinfo=UTC),
-                fields={"liters": 20, "amount": 30, "fuel_type": "Diesel"},
+                fields={"liters": 20, "trip_distance": 250},
             )
             form = await self._open_form()
             self.assertEqual(form["step_id"], "vehicle")
@@ -211,6 +211,36 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(readings[2].average_consumption, 6.1)
             await async_setup_entry(self.hass, entry)
             self.assertEqual(entry.runtime_data.readings, readings)
+            self.entry = entry
+            form = await self._open_form()
+            invalid = upload("Datum;Km-Stand;Spritmenge\n02.03.2025;900;20\n")
+            retry = await self.entries.flow.async_configure(
+                form["flow_id"], {"name": "Other", "fuel_csv": invalid}
+            )
+            self.assertEqual(retry["errors"], {"fuel_csv": "fuel_csv_readings"})
+            self.assertEqual(entry.title, "Car")
+            self.assertEqual(entry.runtime_data.readings, readings)
+            self.assertFalse(uploads.has_file(invalid))
+            partial = upload("Datum;Teil-Km;Spritmenge\n02.03.2025;300;20\n")
+            result = await self.entries.flow.async_configure(
+                retry["flow_id"], {"name": "Car", "fuel_csv": partial}
+            )
+            self.assertEqual(result["reason"], "fuel_csv_imported")
+            self.assertIsNone(entry.runtime_data.latest_reading.amount)
+            self.assertFalse(uploads.has_file(partial))
+            form = await self._open_form()
+            complete = upload("Datum;Teil-Km;Spritmenge;Kosten\n02.03.2025;300;20;30\n")
+            result = await self.entries.flow.async_configure(
+                form["flow_id"], {"name": "Car", "fuel_csv": complete}
+            )
+            self.assertEqual(
+                result["description_placeholders"], {"added": "0", "updated": "1", "unchanged": "0"}
+            )
+            self.assertEqual(len(entry.runtime_data.readings), 4)
+            self.assertEqual(entry.runtime_data.latest_reading.amount, 30)
+            self.assertEqual(entry.runtime_data.latest_reading.total_amount, 87.20)
+            self.assertNotIn("fuel_csv", entry.data)
+            self.reload_entry.assert_not_called()
 
     async def test_cleared_address_stays_empty_on_reopen(self) -> None:
         """Persist the cleared address when the dialog omits the empty field."""

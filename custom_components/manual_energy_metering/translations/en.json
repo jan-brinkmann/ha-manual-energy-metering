@@ -122,9 +122,14 @@
         }
       },
       "vehicle": {
-        "title": "Rename vehicle",
+        "title": "Configure vehicle",
+        "description": "Upload a CSV file to add refuelings and fill in missing details. Existing values and times are preserved.",
         "data": {
-          "name": "Name"
+          "name": "Name",
+          "fuel_csv": "CSV file (optional)"
+        },
+        "data_description": {
+          "fuel_csv": "Use UTF-8, semicolons, dates in DD.MM.YYYY format and costs in EUR."
         }
       },
       "fuel_import": {
@@ -142,17 +147,19 @@
       "invalid_url": "Enter a valid HTTP or HTTPS provider address.",
       "required": "This field is required.",
       "invalid_gas_conversion": "Enter a positive, finite calorific value and volume correction factor.",
-      "fuel_csv_header": "Check the CSV header. Include Datum, Km-Stand, Spritmenge, Kosten, Währung, Tankart and Kraftstoff.",
+      "fuel_csv_header": "Include Datum, Spritmenge and either Teil-Km or Km-Stand in the CSV header.",
+      "fuel_csv_unavailable": "Load the vehicle in Home Assistant before importing refuelings.",
       "fuel_csv_invalid": "Check the date, values and column count on line {line}.",
       "fuel_csv_currency": "Line {line} uses a different currency. Enter the cost in EUR.",
       "fuel_csv_fuel_type": "Check the fuel code on line {line}.",
       "fuel_csv_size": "Choose a non-empty CSV file up to 20 MiB with at most 100,000 records.",
       "fuel_csv_encoding": "Save the CSV file as UTF-8.",
       "fuel_csv_empty": "The CSV contains no valid records.",
-      "fuel_csv_readings": "Check the odometer sequence, trip distances, fuel volumes and amounts in euros and cents.",
+      "fuel_csv_readings": "Each refueling needs a trip distance or two consecutive odometer readings. Check the odometer sequence, fuel volumes and costs.",
       "fuel_csv_upload": "Upload the CSV file again."
     },
     "abort": {
+      "fuel_csv_imported": "Refuelings added: {added}\nUpdated: {updated}\nUnchanged: {unchanged}",
       "reconfigure_successful": "The meter settings were updated.",
       "statistics_exported": "The meter data was exported."
     }
@@ -186,7 +193,7 @@
       "message": "Another reading already exists at the selected date and time."
     },
     "invalid_refueling": {
-      "message": "Select a vehicle and enter a fuel type, a positive volume in liters and a total in euros and cents. The trip distance must be at least 0 km."
+      "message": "Select a vehicle and enter a positive fuel volume and a trip distance. With a previous odometer reading, you can enter the current reading instead. Enter any cost in euros and cents."
     }
   },
   "selector": {
@@ -215,7 +222,7 @@
         },
         "trip_distance": {
           "name": "Trip distance",
-          "description": "Leave blank to calculate the distance from the odometer readings."
+          "description": "Required unless the trip can be calculated from the current and previous odometer readings."
         },
         "liters": {
           "name": "Fuel volume"

@@ -1,7 +1,6 @@
 /** Shared labels for entering and reviewing vehicle refuelings. */
 const fuelLabels = {
   en: {
-    description: "Leave the trip distance blank to use the difference between odometer readings.",
     dateTime: "Date and time",
     readingDate: "Date and time",
     meterReading: "Odometer",
@@ -18,9 +17,9 @@ const fuelLabels = {
     added: "Refueling saved.",
     updated: "Refueling updated.",
     deleted: "Refueling deleted.",
-    confirmDelete: "Delete the refueling at {value} on {date}?",
+    confirmDelete: "Delete the refueling on {date}?",
     trip: "Trip distance (km)",
-    automatic: "Automatic",
+    automatic: "Calculate from odometer readings",
     value: "Odometer (km)",
     distance: "Distance (km)",
     liters: "Fuel volume (L)",
@@ -35,11 +34,10 @@ const fuelLabels = {
     average_consumption: "Average consumption (L/100 km)",
     average_price_per_liter: "Average price (€/L)",
     average_cost_per_100km: "Average cost (€/100 km)",
-    invalid_refueling: "Enter a fuel type, a positive volume and a total in euros and cents. The trip distance must be at least 0 km.",
+    invalid_refueling: "Enter a positive fuel volume and a trip distance. With a previous odometer reading, you can enter the current reading instead. Enter any cost in euros and cents.",
     non_monotonic: "The odometer must increase or stay the same between refuelings.",
   },
   de: {
-    description: "Lass den Tageskilometerzähler leer, um die Strecke aus den Kilometerständen zu berechnen.",
     dateTime: "Datum und Uhrzeit",
     readingDate: "Datum und Uhrzeit",
     meterReading: "Kilometerstand",
@@ -56,9 +54,9 @@ const fuelLabels = {
     added: "Tankvorgang gespeichert.",
     updated: "Tankvorgang aktualisiert.",
     deleted: "Tankvorgang gelöscht.",
-    confirmDelete: "Tankvorgang bei {value} am {date} löschen?",
-    trip: "Tageskilometerzähler (km)",
-    automatic: "Automatisch",
+    confirmDelete: "Tankvorgang am {date} löschen?",
+    trip: "Tageskilometer (km)",
+    automatic: "Automatisch aus Kilometerständen berechnen",
     value: "Kilometerstand (km)",
     distance: "Strecke (km)",
     liters: "Getankte Menge (L)",
@@ -73,7 +71,7 @@ const fuelLabels = {
     average_consumption: "Durchschnittsverbrauch (L/100 km)",
     average_price_per_liter: "Durchschnittspreis (€/L)",
     average_cost_per_100km: "Durchschnittskosten (€/100 km)",
-    invalid_refueling: "Gib eine Kraftstoffart, eine positive Literzahl und den Betrag in Euro und Cent ein. Die Strecke muss mindestens 0 km betragen.",
+    invalid_refueling: "Gib eine positive Literzahl und die Tageskilometer ein. Liegt ein vorheriger Kilometerstand vor, reicht der aktuelle Kilometerstand. Gib Kosten in Euro und Cent an.",
     non_monotonic: "Der Kilometerstand darf zwischen Tankvorgängen nicht sinken.",
   },
 };
@@ -100,14 +98,15 @@ export function fuelTranslations(base, language) {
 export function renderFuelFields(host, types, draft = {}) {
   const t = host._t;
   return `
-    <label>
+    <label class="fuel-detail">
       <span>${t.trip}</span>
       <input id="trip_distance" inputmode="decimal" autocomplete="off"
-        placeholder="${t.automatic}" value="${host._escapeAttribute(draft.trip_distance ?? "")}" />
+        placeholder="${t.automatic}" title="${t.automatic}"
+        value="${host._escapeAttribute(draft.trip_distance ?? "")}" />
     </label>
-    <label>
+    <label class="fuel-detail">
       <span>${t.fuel_type}</span>
-      <input id="fuel_type" list="fuel-types" maxlength="255" required
+      <input id="fuel_type" list="fuel-types" maxlength="255"
         autocomplete="off" value="${host._escapeAttribute(draft.fuel_type ?? "")}" />
       <datalist id="fuel-types">
         ${types.map((type) => `<option value="${host._escapeAttribute(type)}"></option>`).join("")}
@@ -116,7 +115,7 @@ export function renderFuelFields(host, types, draft = {}) {
     ${["liters", "amount"].map((key) => `
       <label>
         <span>${t[key]}</span>
-        <input id="${key}" inputmode="decimal" autocomplete="off" required
+        <input id="${key}" inputmode="decimal" autocomplete="off" ${key === "liters" ? "required" : ""}
           value="${host._escapeAttribute(draft[key] ?? "")}" />
       </label>
     `).join("")}
@@ -124,15 +123,19 @@ export function renderFuelFields(host, types, draft = {}) {
 }
 
 /**
- * Read the receipt without converting a blank trip distance to zero.
+ * Read the receipt, omitting blank optional fields and preserving zero amounts.
  * @param {object} host Card or panel supplying locale-aware number parsing.
  * @returns {object|null} Numeric inputs for the WebSocket request, or null on invalid input.
  */
 export function parseFuelFields(host) {
-  const fields = { fuel_type: host.shadowRoot.querySelector("#fuel_type").value.trim() };
+  const fields = {};
+  const fuelType = host.shadowRoot.querySelector("#fuel_type").value.trim();
+  if (fuelType) {
+    fields.fuel_type = fuelType;
+  }
   for (const key of ["trip_distance", "liters", "amount"]) {
     const raw = host.shadowRoot.querySelector(`#${key}`).value;
-    if (key === "trip_distance" && !raw.trim()) {
+    if (key !== "liters" && !raw.trim()) {
       continue;
     }
     const value = host._parseNumber(raw);
@@ -141,5 +144,5 @@ export function parseFuelFields(host) {
     }
     fields[key] = value;
   }
-  return fields.fuel_type && fields.liters > 0 ? fields : null;
+  return fields.liters > 0 ? fields : null;
 }

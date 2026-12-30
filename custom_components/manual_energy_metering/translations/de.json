@@ -122,9 +122,14 @@
         }
       },
       "vehicle": {
-        "title": "Fahrzeug umbenennen",
+        "title": "Fahrzeug konfigurieren",
+        "description": "Lade eine CSV-Datei hoch, um Tankvorgänge hinzuzufügen und fehlende Angaben zu ergänzen. Vorhandene Werte und Uhrzeiten bleiben erhalten.",
         "data": {
-          "name": "Name"
+          "name": "Name",
+          "fuel_csv": "CSV-Datei (optional)"
+        },
+        "data_description": {
+          "fuel_csv": "UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ und Kosten in EUR."
         }
       },
       "fuel_import": {
@@ -142,17 +147,19 @@
       "invalid_url": "Gib eine gültige HTTP- oder HTTPS-Provider-Adresse ein.",
       "required": "Dieses Feld ist erforderlich.",
       "invalid_gas_conversion": "Gib für Brennwert und Zustandszahl positive, endliche Zahlen ein.",
-      "fuel_csv_header": "Prüfe die Kopfzeile. Die CSV benötigt Datum, Km-Stand, Spritmenge, Kosten, Währung, Tankart und Kraftstoff.",
+      "fuel_csv_header": "Die CSV benötigt die Spalten Datum, Spritmenge und mindestens eine der Spalten Teil-Km oder Km-Stand.",
+      "fuel_csv_unavailable": "Lade das Fahrzeug in Home Assistant, bevor du Tankvorgänge importierst.",
       "fuel_csv_invalid": "Prüfe Datum, Werte und Spaltenzahl in Zeile {line}.",
       "fuel_csv_currency": "Gib die Kosten in Zeile {line} in EUR an.",
       "fuel_csv_fuel_type": "Prüfe die Kraftstoffnummer in Zeile {line}.",
       "fuel_csv_size": "Wähle eine CSV-Datei mit bis zu 20 MiB und 1 bis 100.000 Einträgen.",
       "fuel_csv_encoding": "Speichere die CSV-Datei in UTF-8.",
       "fuel_csv_empty": "Die CSV enthält keine gültigen Einträge.",
-      "fuel_csv_readings": "Prüfe die Reihenfolge der Kilometerstände, die Strecken, die getankten Mengen und die Beträge in Euro und Cent.",
+      "fuel_csv_readings": "Jeder Tankvorgang braucht Tageskilometer oder zwei aufeinanderfolgende Kilometerstände. Prüfe die Reihenfolge der Kilometerstände, die getankten Mengen und die Kosten.",
       "fuel_csv_upload": "Lade die CSV-Datei erneut hoch."
     },
     "abort": {
+      "fuel_csv_imported": "Tankvorgänge hinzugefügt: {added}\nErgänzt: {updated}\nUnverändert: {unchanged}",
       "reconfigure_successful": "Die Zählereinstellungen wurden aktualisiert.",
       "statistics_exported": "Die Zählerdaten wurden exportiert."
     }
@@ -186,7 +193,7 @@
       "message": "Zum ausgewählten Datum und Zeitpunkt existiert bereits ein anderer Zählerstand."
     },
     "invalid_refueling": {
-      "message": "Wähle ein Fahrzeug und gib die Kraftstoffart, eine positive Literzahl und den Betrag in Euro und Cent ein. Die Strecke muss mindestens 0 km betragen."
+      "message": "Wähle ein Fahrzeug und gib eine positive Literzahl und die Tageskilometer ein. Liegt ein vorheriger Kilometerstand vor, reicht der aktuelle Kilometerstand. Gib Kosten in Euro und Cent an."
     }
   },
   "selector": {
@@ -215,7 +222,7 @@
         },
         "trip_distance": {
           "name": "Strecke seit dem letzten Tankvorgang",
-          "description": "Bei leerem Feld berechnet die Integration die Strecke aus den Kilometerständen."
+          "description": "Pflichtfeld, wenn sich die Strecke aus dem aktuellen und dem vorherigen Kilometerstand nicht berechnen lässt."
         },
         "liters": {
           "name": "Getankte Menge"

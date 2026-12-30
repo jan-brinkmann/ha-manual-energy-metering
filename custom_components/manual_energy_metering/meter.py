@@ -138,7 +138,7 @@ class ReadingError(ValueError):
         self.translation_key = translation_key
 
 
-_ReadingT = TypeVar("_ReadingT", bound=Reading)
+_ReadingT = TypeVar("_ReadingT", bound=Reading[float | None])
 
 
 class BaseMeter(Generic[_ReadingT]):
@@ -199,7 +199,7 @@ class BaseMeter(Generic[_ReadingT]):
                 updated = upsert_reading(self._readings, reading)
             except ValueError as err:
                 raise ReadingError("non_monotonic", str(err)) from err
-            await self._async_save_readings(updated)
+            await self._async_save_readings(updated, changed=reading.timestamp)
 
             return self._saved_reading(reading.timestamp)
 
@@ -227,7 +227,7 @@ class BaseMeter(Generic[_ReadingT]):
                 ) from err
             except ValueError as err:
                 raise ReadingError("non_monotonic", str(err)) from err
-            await self._async_save_readings(updated)
+            await self._async_save_readings(updated, changed=reading.timestamp)
 
             return self._saved_reading(reading.timestamp)
 
@@ -264,8 +264,10 @@ class BaseMeter(Generic[_ReadingT]):
         """Validate an edit under the write lock, using the original reading if needed."""
         return self._make_reading(value, timestamp, fields)
 
-    async def _async_save_readings(self, updated: list[_ReadingT]) -> None:
-        """Persist a validated timeline before notifying listeners."""
+    async def _async_save_readings(
+        self, updated: list[_ReadingT], *, changed: datetime | None = None
+    ) -> None:
+        """Persist a timeline with the timestamp of any added or edited reading."""
         raise NotImplementedError
 
     def _notify_listeners(self) -> None:
@@ -932,6 +934,7 @@ class ManualEnergyMetering(BaseMeter[Reading]):
         self,
         updated: list[Reading],
         *,
+        changed: datetime | None = None,
         imported_excluded_hours: set[datetime] | None = None,
         imported_statistics_source: str | None = None,
     ) -> None:

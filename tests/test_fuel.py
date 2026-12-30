@@ -107,9 +107,13 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.meter = FuelMeter(self.hass, self.entry, "Car")
 
     async def test_receipt_edits_and_reload(self) -> None:
-        """Recalculate automatic distances while retaining manually entered trips."""
+        """Restore a legacy first purchase and recalculate later automatic distances."""
         meter = self.meter
-        first = await meter.async_add_reading(1000, _START, fields=_RECEIPT)
+        await meter._store.async_save(
+            {"readings": [{"timestamp": _START.isoformat(), "value": 1000, **_RECEIPT}]}
+        )
+        await meter.async_load()
+        first = meter.latest_reading
         self.assertIsNone(first.distance)
         self.assertIsNone(first.consumption)
         self.assertIsNone(first.cost_per_100km)
@@ -137,7 +141,9 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meter.latest_reading.total_distance, 450)
         self.assertEqual(meter.latest_reading.total_amount, 205.20)
         self.assertAlmostEqual(meter.latest_reading.average_consumption, 8000 / 450)
-        await meter.async_update_reading(_START, 1100, _START, fields=_RECEIPT)
+        await meter.async_update_reading(
+            _START, 1100, _START, fields={**_RECEIPT, "trip_distance": 0}
+        )
         self.assertEqual(meter.readings[1].distance, 250)
         self.assertEqual(meter.readings[1].consumption, 16)
         restored = FuelMeter(self.hass, self.entry, "Car")
@@ -243,6 +249,20 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.meter.readings), 1)
         self.assertEqual(self.meter.latest_reading.price_per_liter, 1.75)
         self.assertAlmostEqual(self.meter.latest_reading.cost_per_100km, 14)
+        await self.hass.services.async_call(
+            DOMAIN,
+            "add_refueling",
+            {
+                "config_entry_id": "car",
+                "timestamp": (_START + _HOUR).isoformat(),
+                "trip_distance": 200,
+                "liters": 10,
+            },
+            blocking=True,
+        )
+        self.assertEqual(self.meter.latest_reading.consumption, 5)
+        self.assertIsNone(self.meter.latest_reading.value)
+        self.assertIsNone(self.meter.latest_reading.amount)
 
     async def test_interpolation(self) -> None:
         """Interpolate independently across rising and falling values and hold fuel types."""
@@ -276,7 +296,11 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_inputs_are_atomic(self) -> None:
         """Reject invalid receipts and collisions without modifying saved data."""
-        first = await self.meter.async_add_reading(1000, _START, fields=_RECEIPT)
+        with self.assertRaises(ReadingError):
+            await self.meter.async_add_reading(1000, _START, fields=_RECEIPT)
+        first = await self.meter.async_add_reading(
+            1000, _START, fields={**_RECEIPT, "trip_distance": 0}
+        )
         end = _START + _HOUR
         for value in (
             {"liters": 0},
@@ -315,6 +339,106 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.meter.latest_reading.average_consumption, 8)
         self.assertEqual(self.meter.latest_reading.average_price_per_liter, 1.605)
         self.assertEqual(self.meter.latest_reading.average_cost_per_100km, 13.68)
+
+    async def test_partial_receipts(self) -> None:
+        """Keep missing values as gaps and calculate averages using matching inputs."""
+        meter = self.meter
+        first = await meter.async_add_reading(
+            None, _START, fields={"liters": 20, "trip_distance": 250}
+        )
+        self.assertEqual(first.consumption, 8)
+        self.assertEqual(first.total_liters, 20)
+        self.assertEqual(first.total_distance, 250)
+        for field in (
+            "value", "amount", "fuel_type", "price_per_liter", "cost_per_100km",
+            "total_amount", "average_price_per_liter", "average_cost_per_100km",
+        ):
+            self.assertIsNone(getattr(first, field))
+        with self.assertRaises(ReadingError):
+            await meter.async_add_reading(1000, _START + _HOUR, fields={"liters": 20})
+        await meter.async_add_reading(
+            1000, _START + _HOUR, fields={"liters": 20, "trip_distance": 250, "amount": 30}
+        )
+        self.assertEqual(meter.latest_reading.average_price_per_liter, 1.5)
+        self.assertEqual(meter.latest_reading.average_cost_per_100km, 12)
+        last = await meter.async_add_reading(1400, _START + 2 * _HOUR, fields={"liters": 40})
+        self.assertEqual(last.distance, 400)
+        self.assertEqual(last.average_consumption, 8000 / 900)
+        self.assertIsNone(last.average_price_per_liter)
+        self.assertIsNone(last.total_amount)
+        restored = FuelMeter(self.hass, self.entry, "Car")
+        await restored.async_load()
+        self.assertEqual(restored.readings, meter.readings)
+        self.assertIsNone(_meter_payload(restored)["readings"][-1]["value"])
+
+    async def test_reimport_completes_receipts(self) -> None:
+        """Match local dates across different times and persist only missing fields."""
+        meter = self.meter
+        await meter.async_add_reading(
+            None, _START, fields={"liters": 20, "trip_distance": 250, "amount": 0}
+        )
+        await meter.async_add_reading(
+            1500, _START + _HOUR, fields={"liters": 30, "trip_distance": 500, "fuel_type": "E5"}
+        )
+        csv = (
+            "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Kraftstoff\n"
+            "01.01.2026;1000;250;20;30;7\n"
+            "01.01.2026;1500;450;30;45;20\n"
+            "02.01.2026;1800;;20;30;7\n"
+        )
+        rows = [item.as_dict(derived=False) for item in parse_fuel_csv(csv)]
+        counts = await meter.async_import_readings(rows)
+        self.assertEqual(counts, {"added": 1, "updated": 2, "unchanged": 0})
+        first, second, last = meter.readings
+        self.assertEqual((first.timestamp, first.value, first.amount), (_START, 1000, 0))
+        self.assertEqual(first.fuel_type, "Super")
+        self.assertEqual((second.timestamp, second.distance), (_START + _HOUR, 500))
+        self.assertEqual(second.fuel_type, "E5")
+        self.assertEqual(second.price_per_liter, 1.5)
+        self.assertEqual(last.total_amount, 75)
+        self.assertEqual(last.total_distance, 1050)
+        with patch.object(meter._store, "async_save") as save:
+            counts = await meter.async_import_readings(rows)
+            self.assertEqual(counts, {"added": 0, "updated": 0, "unchanged": 3})
+            save.assert_not_called()
+        with self.assertRaises(ValueError):
+            await meter.async_import_readings([{**rows[2], "value": 900}])
+        self.assertEqual(meter.readings, (first, second, last))
+
+    async def test_same_day_import(self) -> None:
+        """Insert an earlier stop without shifting a matched local timestamp."""
+        meter = self.meter
+        evening = datetime(2026, 1, 1, 23, 30, tzinfo=UTC)
+        await meter.async_add_reading(
+            1500, evening, fields={"liters": 30, "trip_distance": 500}
+        )
+        with patch(
+            "homeassistant.util.dt.DEFAULT_TIME_ZONE",
+            new=ZoneInfo("Europe/Berlin"),
+        ):
+            content = (
+                "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten\n"
+                "02.01.2026;1000;250;20;30\n"
+                "02.01.2026;1500;500;30;45\n"
+            )
+            rows = [item.as_dict(derived=False) for item in parse_fuel_csv(content)]
+            await meter.async_import_readings(rows)
+            first, last = meter.readings
+            self.assertEqual(first.timestamp, evening - timedelta(minutes=1))
+            self.assertEqual(last.timestamp, evening)
+            self.assertEqual(last.amount, 45)
+            self.assertEqual(last.total_amount, 75)
+            self.assertEqual(
+                await meter.async_import_readings(rows),
+                {"added": 0, "updated": 0, "unchanged": 2},
+            )
+            extra = parse_fuel_csv(
+                "Datum;Km-Stand;Spritmenge\n03.01.2026;1800;20\n",
+                existing=True,
+            )
+            await meter.async_import_readings([extra[0].as_dict(derived=False)])
+            self.assertEqual(meter.latest_reading.distance, 300)
+            self.assertIsNone(meter.latest_reading.amount)
 
     async def test_history_gaps(self) -> None:
         """Keep zero-distance stops as boundaries for both distance-dependent measurements."""
@@ -562,6 +686,17 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         )
         connection.send_result.assert_called_once()
         self.assertEqual(meter.latest_reading.distance, 300)
+        await meter.async_add_reading(
+            None, end, fields={"trip_distance": 300, "liters": 20}
+        )
+        stats, changes = await history()
+        self.assertEqual(changes[-1].state, "unknown")
+        for field in ("value", "amount", "price_per_liter", "total_amount"):
+            self.assertEqual(hass.states.get(ids[field]).state, "unknown")
+            self.assertTrue(all(row["start"] < end.timestamp() for row in stats[ids[field]]))
+        self.assertAlmostEqual(
+            float(hass.states.get(ids["consumption"]).state), 20 / 300 * 100
+        )
         await meter.async_delete_reading(end)
         await meter.async_delete_reading(_START + _HOUR)
         await meter.async_delete_reading(_START)

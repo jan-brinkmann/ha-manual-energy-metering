@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -58,11 +59,13 @@ from .csv_transfer import (
     parse_meter_csv,
     validate_meter_name,
 )
+from .fuel import FuelMeter
 from .fuel_csv import read_uploaded_fuel_csv
 from .panel import async_register_import_ui
 from .vision import VisionError, chat_completions_url, normalize_vision_url
 
 _HEADER_FRONTEND_BASE = "HA-Frontend-Base"
+_FUEL_CSV_SELECTOR = FileSelector(FileSelectorConfig(accept=".csv,text/csv"))
 
 
 def _gas_conversion_fields(defaults: dict[str, Any]) -> dict[vol.Marker, Any]:
@@ -239,13 +242,7 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="fuel_import",
-            data_schema=vol.Schema(
-                {
-                    vol.Optional("fuel_csv"): FileSelector(
-                        FileSelectorConfig(accept=".csv,text/csv")
-                    ),
-                }
-            ),
+            data_schema=vol.Schema({vol.Optional("fuel_csv"): _FUEL_CSV_SELECTOR}),
             errors=errors,
             description_placeholders={"line": line},
             last_step=True,
@@ -404,23 +401,63 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_vehicle(
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Rename a vehicle while keeping its stored receipts and sensor IDs."""
+        """Rename a vehicle or merge a CSV into its live history before applying a rename."""
         entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        line = ""
+        name = entry.title
         if user_input is not None:
             await self.async_set_unique_id(entry.unique_id)
             self._abort_if_unique_id_mismatch()
-            return self.async_update_reload_and_abort(
-                entry, title=user_input[CONF_NAME], data_updates=user_input
-            )
+            name = user_input[CONF_NAME]
+            if not (file_id := user_input.get("fuel_csv")):
+                return self.async_update_reload_and_abort(
+                    entry,
+                    title=name,
+                    data_updates={CONF_NAME: name},
+                    reload_even_if_entry_is_unchanged=False,
+                )
+            try:
+                readings = await self.hass.async_add_executor_job(
+                    partial(read_uploaded_fuel_csv, self.hass, file_id, existing=True)
+                )
+                meter = self.hass.data[DOMAIN].get(entry.entry_id)
+                if not isinstance(meter, FuelMeter):
+                    raise CsvTransferError("fuel_csv_unavailable", "")
+                counts = await meter.async_import_readings(readings)
+            except CsvTransferError as err:
+                errors["fuel_csv"] = err.code
+                line = str(err)
+            except (ValueError, OverflowError):
+                errors["fuel_csv"] = "fuel_csv_readings"
+            else:
+                if name != entry.title:
+                    self.hass.config_entries.async_update_entry(
+                        entry, title=name, data={**entry.data, CONF_NAME: name}
+                    )
+                    self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                return self.async_abort(
+                    reason="fuel_csv_imported",
+                    description_placeholders={
+                        key: str(value) for key, value in counts.items()
+                    },
+                )
         return self.async_show_form(
             step_id="vehicle",
-            data_schema=vol.Schema({vol.Required(CONF_NAME, default=entry.title): str}),
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_NAME, default=name): str,
+                    vol.Optional("fuel_csv"): _FUEL_CSV_SELECTOR,
+                }
+            ),
+            errors=errors,
+            description_placeholders={"line": line},
         )
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Route vehicle renames or update a utility meter's settings."""
+        """Route vehicle imports and renames or update a utility meter's settings."""
         entry = self._get_reconfigure_entry()
         if entry.data[CONF_METER_TYPE] == METER_TYPE_FUEL:
             return await self.async_step_vehicle(user_input)

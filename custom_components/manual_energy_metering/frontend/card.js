@@ -837,7 +837,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
                 type="text"
                 inputmode="decimal"
                 autocomplete="off"
-                required
+                ${this._isFuel ? "" : "required"}
                 value="${this._escapeAttribute(this._formValue)}"
               />
             </label>
@@ -1455,7 +1455,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
     const noReading =
       data.lastReading === null || data.lastReading === undefined;
     const reading = noReading
-      ? this._t.noReadings
+      ? (data.lastReadingTimestamp && this._isFuel ? "—" : this._t.noReadings)
       : this._formatReading(data.lastReading, data.unit);
     const timestamp = data.lastReadingTimestamp
       ? this._formatDate(data.lastReadingTimestamp)
@@ -2337,7 +2337,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
     this._formTimestamp = timestamp;
     this._timestampDirty = true;
 
-    if (!timestamp || rawValue.trim() === "") {
+    if (!timestamp || (!this._isFuel && rawValue.trim() === "")) {
       this._setMessage(this._t.required, "error");
       return;
     }
@@ -2345,14 +2345,14 @@ class ManualEnergyMeteringCard extends HTMLElement {
       this._setMessage(this._t.noGrouping, "error");
       return;
     }
-    const value = this._parseNumber(rawValue);
-    if (!Number.isFinite(value) || value < 0) {
+    const value = rawValue.trim() ? this._parseNumber(rawValue) : undefined;
+    if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
       this._setMessage(this._t.invalidValue, "error");
       return;
     }
 
     const fields = this._isFuel ? parseFuelFields(this) : {};
-    if (!fields) {
+    if (!fields || (value === undefined && fields.trip_distance === undefined)) {
       this._setMessage(this._t.invalid_refueling, "error");
       return;
     }
@@ -2361,7 +2361,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
       this._lastResult = await this._hass.callWS({
         type: `${DOMAIN}/card/add`,
         entity_id: this._config.entity,
-        value,
+        ...(value === undefined ? {} : { value }),
         timestamp,
         ...fields,
       });
@@ -2859,6 +2859,8 @@ class ManualEnergyMeteringCard extends HTMLElement {
         align-items: start;
       }
       label { display: grid; gap: 7px; min-width: 0; }
+      .fuel-detail { grid-column: 1 / -1; }
+      #trip_distance::placeholder { font-size: 0.75rem; }
       label span {
         color: var(--secondary-text-color);
         font-size: 0.82rem;

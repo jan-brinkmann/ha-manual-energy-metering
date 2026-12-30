@@ -61,7 +61,7 @@ WS_LIST_EXPORT_STATISTICS = f"{DOMAIN}/statistics/list"
 WS_EXPORT_STATISTIC = f"{DOMAIN}/statistics/export"
 PAGE_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
 _REFUELING_FIELDS = {
-    vol.Optional(key): vol.Any(int, float, str) for key in FUEL_FIELDS
+    vol.Optional(key): vol.Any(None, int, float, str) for key in FUEL_FIELDS
 }
 _HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.1"
 
@@ -541,7 +541,7 @@ async def websocket_export_statistic(
         vol.Required("type"): WS_ADD_READING,
         **_REFUELING_FIELDS,
         vol.Required(CONF_CONFIG_ENTRY_ID): str,
-        vol.Required(ATTR_VALUE): vol.Any(int, float, str),
+        vol.Optional(ATTR_VALUE): vol.Any(None, int, float, str),
         vol.Required(ATTR_TIMESTAMP): str,
         vol.Optional("page"): PAGE_SCHEMA,
     }
@@ -557,7 +557,7 @@ async def websocket_add_reading(
         return
     try:
         await meter.async_add_reading(
-            msg[ATTR_VALUE], msg[ATTR_TIMESTAMP], fields=_refueling_fields(msg)
+            msg.get(ATTR_VALUE), msg[ATTR_TIMESTAMP], fields=_refueling_fields(msg)
         )
     except ReadingError as err:
         _send_reading_error(connection, msg, err)
@@ -574,7 +574,7 @@ async def websocket_add_reading(
         **_REFUELING_FIELDS,
         vol.Required(CONF_CONFIG_ENTRY_ID): str,
         vol.Required("original_timestamp"): str,
-        vol.Required(ATTR_VALUE): vol.Any(int, float, str),
+        vol.Optional(ATTR_VALUE): vol.Any(None, int, float, str),
         vol.Required(ATTR_TIMESTAMP): str,
         vol.Optional("page"): PAGE_SCHEMA,
     }
@@ -590,7 +590,7 @@ async def websocket_update_reading(
         return
     try:
         await meter.async_update_reading(
-            msg["original_timestamp"], msg[ATTR_VALUE], msg[ATTR_TIMESTAMP],
+            msg["original_timestamp"], msg.get(ATTR_VALUE), msg[ATTR_TIMESTAMP],
             fields=_refueling_fields(msg),
         )
     except ReadingError as err:
@@ -634,7 +634,7 @@ async def websocket_delete_reading(
         vol.Required("type"): WS_CARD_ADD_READING,
         **_REFUELING_FIELDS,
         vol.Required("entity_id"): cv.entity_id,
-        vol.Required(ATTR_VALUE): vol.Any(int, float, str),
+        vol.Optional(ATTR_VALUE): vol.Any(None, int, float, str),
         vol.Required(ATTR_TIMESTAMP): str,
     }
 )
@@ -649,7 +649,7 @@ async def websocket_card_add_reading(
         return
     try:
         await meter.async_add_reading(
-            msg[ATTR_VALUE], msg[ATTR_TIMESTAMP], fields=_refueling_fields(msg)
+            msg.get(ATTR_VALUE), msg[ATTR_TIMESTAMP], fields=_refueling_fields(msg)
         )
     except ReadingError as err:
         _send_reading_error(connection, msg, err)

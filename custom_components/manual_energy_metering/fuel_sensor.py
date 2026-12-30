@@ -38,7 +38,7 @@ from .const import (
 )
 from .entity_statistics import ManageEntityStatistics
 from .fuel import FuelGap, FuelMeter
-from .fuel_history import FuelStatistics, FuelTypeHistory
+from .fuel_history import FuelStatistics, FuelTypeHistory, first_known_value
 from .interpolation import Reading
 
 FUEL_SENSORS = (
@@ -253,7 +253,9 @@ class FuelSensor(SensorEntity):
         # already include the first receipt and therefore start from zero.
         baseline = None
         if has_sum:
-            baseline = points[0].value if self._field == "value" and points else 0.0
+            baseline = 0.0
+            if self._field == "value":
+                baseline = first_known_value(points)
         metadata = StatisticMetaData(
             statistic_id=self.entity_id,
             source=RECORDER_DOMAIN,

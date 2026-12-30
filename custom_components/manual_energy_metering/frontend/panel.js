@@ -12,6 +12,16 @@ const METER_ICONS = {
 };
 const METER_TYPE_ORDER = Object.keys(METER_ICONS);
 
+const FUEL_RECEIPT_FIELDS = [
+  "distance", "liters", "amount", "fuel_type",
+  "consumption", "price_per_liter", "cost_per_100km",
+];
+const FUEL_HISTORY_GROUPS = [
+  ["value", ...FUEL_RECEIPT_FIELDS],
+  ["total_liters", "total_amount", "total_distance"],
+  ["average_consumption", "average_price_per_liter", "average_cost_per_100km"],
+];
+
 const ICONS = {
   add: "M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z",
   check: "M21,7L9,19L3.5,13.5L4.91,12.09L9,16.17L19.59,5.59L21,7Z",
@@ -43,7 +53,7 @@ const TRANSLATIONS = {
     pageDescription: "Page {page} of {pages} · {count} readings in total",
     previous: "Previous",
     next: "Next",
-    inputHint: "Enter without thousands separators.",
+    inputHint: "No thousands separators",
     noGrouping: "Enter the meter reading without thousands separators.",
     value: "Meter reading",
     convertedValue: "Converted to {unit}",
@@ -183,7 +193,7 @@ const TRANSLATIONS = {
     pageDescription: "Seite {page} von {pages} · insgesamt {count} Zählerstände",
     previous: "Zurück",
     next: "Weiter",
-    inputHint: "Ohne Tausendertrennzeichen eingeben.",
+    inputHint: "Ohne Tausendertrennzeichen",
     noGrouping: "Gib den Zählerstand ohne Tausendertrennzeichen ein.",
     value: "Zählerstand",
     convertedValue: "Umrechnung in {unit}",
@@ -574,7 +584,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
             <h1>
               <span>${this._escape(title)}</span>${this._renderMeterTypeIcon()}
             </h1>
-            <p>${this._escape(t.description)}</p>
+            ${this._data?.meter_type === "fuel" ? "" : `<p>${this._escape(t.description)}</p>`}
             ${this._renderStatisticReferences()}
           </div>
         </header>
@@ -1891,11 +1901,11 @@ class ManualEnergyMeteringPanel extends HTMLElement {
               type="text"
               inputmode="decimal"
               autocomplete="off"
-              required
-              aria-describedby="value-hint"
+              ${this._data.meter_type === "fuel" && !initial ? "" : "required"}
+              placeholder="${this._escapeAttribute(t.inputHint)}"
+              title="${this._escapeAttribute(t.inputHint)}"
               value="${this._escapeAttribute(this._formValue)}"
             />
-            <small id="value-hint">${this._escape(t.inputHint)}</small>
           </label>
           ${this._data.meter_type === "fuel" && !initial
             ? renderFuelFields(this, this._data.fuel_types, this._fuelDraft)
@@ -2018,12 +2028,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     const fuel = this._data.meter_type === "fuel";
     const secondaryUnits = Object.keys(this._data.secondary_statistics || {});
     const primaryLabel = fuel ? t.value : `${t.value} (${this._data.unit})`;
-    const fields = fuel
-      ? [
-          "distance", "liters", "amount", "fuel_type",
-          "consumption", "price_per_liter", "cost_per_100km",
-        ]
-      : secondaryUnits;
+    const fields = fuel ? FUEL_RECEIPT_FIELDS : secondaryUnits;
     const labels = fields.map((key) => fuel ? t[key] : t.convertedValue.replace("{unit}", key));
     return `
       <div class="readings-table${fuel ? " fuel-table" : secondaryUnits.length ? " with-converted-values" : ""}"
@@ -2261,9 +2266,10 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     const valueInput = this.shadowRoot.querySelector("#value");
     const timestamp = timestampInput.value;
     const rawValue = valueInput.value;
-    const value = this._parseNumber(rawValue);
+    const fuel = this._data.meter_type === "fuel" && !this._fuelDraft?.initial;
+    const value = rawValue.trim() ? this._parseNumber(rawValue) : undefined;
 
-    if (!timestamp || rawValue.trim() === "") {
+    if (!timestamp || (!fuel && value === undefined)) {
       this._showMessage(this._t.required, "error");
       return;
     }
@@ -2271,15 +2277,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       this._showMessage(this._t.noGrouping, "error");
       return;
     }
-    if (!Number.isFinite(value) || value < 0) {
+    if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
       this._showMessage(this._t.invalidValue, "error");
       return;
     }
 
-    const fields = this._data.meter_type === "fuel" && !this._fuelDraft?.initial
-      ? parseFuelFields(this)
-      : {};
-    if (!fields) {
+    const fields = fuel ? parseFuelFields(this) : {};
+    if (!fields || (value === undefined && fields.trip_distance === undefined)) {
       this._showMessage(this._t.invalid_refueling, "error");
       return;
     }
@@ -2289,7 +2293,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         this._data = await this._call(`${DOMAIN}/readings/update`, {
           original_timestamp: this._editingTimestamp,
           timestamp,
-          value,
+          ...(value === undefined ? {} : { value }),
           ...fields,
           page: this._page,
         });
@@ -2304,7 +2308,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       } else {
         this._data = await this._call(`${DOMAIN}/readings/add`, {
           timestamp,
-          value,
+          ...(value === undefined ? {} : { value }),
           ...fields,
         });
         this._page = this._data.page;
@@ -2333,7 +2337,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       new Date(reading.timestamp),
       false
     );
-    this._formValue = this._formatInputNumber(reading.value);
+    this._formValue = reading.value == null ? "" : this._formatInputNumber(reading.value);
     if (this._data.meter_type === "fuel") {
       this._fuelDraft = {
         initial: reading.initial === true,
@@ -2368,7 +2372,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   async _deleteReading(index) {
     const reading = this._data.readings[index];
     const prompt = this._t.confirmDelete
-      .replace("{value}", this._formatReading(reading.value))
+      .replace("{value}", reading.value == null ? "" : this._formatReading(reading.value))
       .replace("{date}", this._formatDate(reading.timestamp));
     if (!window.confirm(prompt)) {
       return;
@@ -2609,16 +2613,24 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render statistics, available history links, and the secondary unit selection.
+   * Render grouped vehicle history links or utility statistics and secondary units.
    *
    * @returns {string} Reference HTML or an empty string.
    */
   _renderStatisticReferences() {
     if (this._data?.meter_type === "fuel" && this._hass?.panels?.history) {
-      const links = Object.entries(this._data.history_urls)
-        .filter(([, url]) => url)
-        .map(([field, url]) => `<a href="${this._escapeAttribute(url)}">${this._escape(this._t[field])}</a>`);
-      return links.length ? `<div class="statistic-reference">${links.join("")}</div>` : "";
+      const urls = this._data.history_urls;
+      const t = this._t;
+      return FUEL_HISTORY_GROUPS.map((fields) => {
+        const links = fields
+          .filter((field) => urls[field])
+          .map((field) =>
+            `<a href="${this._escapeAttribute(urls[field])}">${this._escape(t[field])}</a>`
+          );
+        return links.length
+          ? `<div class="statistic-reference fuel-history-row">${links.join("")}</div>`
+          : "";
+      }).join("");
     }
     if (!this._data?.statistic_id) {
       return "";
@@ -2723,6 +2735,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         margin-bottom: 28px;
       }
       .hero-content { min-width: 0; }
+      .hero:has(.fuel-history-row) { max-width: none; }
       .back-button {
         display: grid;
         place-items: center;
@@ -2782,6 +2795,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       .statistic-reference span {
         color: var(--secondary-text-color);
       }
+      .fuel-history-row { column-gap: 6px; }
+      .fuel-history-row + .fuel-history-row { margin-top: 6px; }
+      .fuel-history-row a { overflow-wrap: anywhere; }
       .statistic-reference a, .statistics-history-link {
         color: var(--link-text-color, var(--primary-color));
       }
@@ -2853,7 +2869,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         gap: 16px;
         align-items: start;
       }
-      .fuel-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .fuel-form { grid-template-columns: repeat(2, minmax(0, 1fr)) min(54%, 25rem); }
       .fuel-form label { min-width: 0; }
       .fuel-form .form-actions { grid-column: 1 / -1; margin-top: 0; }
       label { display: grid; gap: 7px; }

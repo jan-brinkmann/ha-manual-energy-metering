@@ -42,7 +42,6 @@ add_refueling:
         datetime:
     odometer:
       name: Odometer
-      required: true
       selector:
         number:
           min: 0
@@ -51,7 +50,7 @@ add_refueling:
           unit_of_measurement: km
     trip_distance:
       name: Trip distance
-      description: Leave blank to use the difference from the previous odometer reading.
+      description: Required unless the trip can be calculated from the current and previous odometer readings.
       selector:
         number:
           min: 0
@@ -69,7 +68,6 @@ add_refueling:
           unit_of_measurement: L
     amount:
       name: Receipt total
-      required: true
       selector:
         number:
           min: 0
@@ -78,7 +76,6 @@ add_refueling:
           unit_of_measurement: €
     fuel_type:
       name: Fuel type
-      required: true
       selector:
         select:
           options: ["Super E5", "Super E10", "Super Plus", "Diesel", "HVO100", "LPG", "E85"]

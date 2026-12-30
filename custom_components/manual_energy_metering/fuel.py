@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import logging
 import math
-from bisect import bisect_right
+from bisect import bisect_right, insort
+from collections import defaultdict
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from operator import attrgetter
-from typing import Any
+from typing import Any, ClassVar
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
 from .interpolation import Reading, interpolate_ordered_value, validate_readings
 from .meter import BaseMeter, ReadingError
@@ -30,16 +32,17 @@ class FuelGap:
 
 
 @dataclass(frozen=True, slots=True)
-class FuelReading(Reading):
+class FuelReading(Reading[float | None]):
     """A fuel receipt or an initial odometer reading without a purchase."""
 
+    allow_missing: ClassVar[bool] = True
     liters: float | None
     amount: float | None
     fuel_type: str | None
     trip_distance: float | None = None
     distance: float | None = None
     total_liters: float = 0.0
-    total_amount: float = 0.0
+    total_amount: float | None = None
     total_distance: float = 0.0
     average_consumption: float | None = None
     average_price_per_liter: float | None = None
@@ -94,6 +97,65 @@ class FuelReading(Reading):
         return data
 
 
+def _match_receipt(
+    candidates: list[FuelReading], incoming: FuelReading
+) -> FuelReading | None:
+    """Find a same-day purchase by volume and mileage, preferring an exact timestamp."""
+    matches = []
+    for stored in candidates:
+        if stored.liters != incoming.liters:
+            continue
+        if stored.value is not None and incoming.value is not None:
+            if stored.value != incoming.value:
+                continue
+        elif (
+            stored.distance is not None
+            and incoming.distance is not None
+            and stored.distance != incoming.distance
+        ):
+            continue
+        matches.append(stored)
+    if len(matches) <= 1:
+        return matches[0] if matches else None
+    for stored in matches:
+        if stored.timestamp == incoming.timestamp:
+            return stored
+    raise ReadingError("invalid_import", "Ambiguous refueling on the import date")
+
+
+def _import_timestamp(
+    incoming: FuelReading, day_readings: list[FuelReading]
+) -> datetime:
+    """Place a new purchase on its local date without moving existing timestamps."""
+    point = incoming.timestamp
+    occupied = {item.timestamp for item in day_readings}
+    earlier = later = None
+    if incoming.value is not None:
+        for item in day_readings:
+            if item.value is None:
+                continue
+            if item.value < incoming.value:
+                earlier = item.timestamp
+            elif item.value > incoming.value:
+                later = item.timestamp
+                break
+    step = timedelta(minutes=1)
+    if earlier is not None and point <= earlier:
+        point = earlier + step
+    if later is not None and point >= later:
+        point = later - step
+        step = -step
+    while point in occupied:
+        point += step
+    if (
+        (earlier is not None and point <= earlier)
+        or (later is not None and point >= later)
+        or dt_util.as_local(point).date() != dt_util.as_local(incoming.timestamp).date()
+    ):
+        raise ReadingError("invalid_import", "No free time on the import date")
+    return point
+
+
 class FuelMeter(BaseMeter[FuelReading]):
     """Keep one vehicle's receipts and independent numeric interpolation curves."""
 
@@ -108,12 +170,13 @@ class FuelMeter(BaseMeter[FuelReading]):
     ) -> FuelReading:
         """Validate a purchase or an imported odometer-only starting point."""
         point = cls._normalize_timestamp(timestamp)
-        odometer = cls._normalize_value(value)
+        odometer = cls._normalize_value(value) if value is not None else None
         fields = fields or {}
         fuel_type = fields.get("fuel_type")
         trip = fields.get("trip_distance")
         if (
             fields.get("initial") is True
+            and odometer is not None
             and fields.get("liters") is None
             and fields.get("amount") is None
             and trip is None
@@ -122,20 +185,40 @@ class FuelMeter(BaseMeter[FuelReading]):
             return FuelReading(point, odometer, None, None, fuel_type)
         try:
             liters = cls._normalize_value(fields.get("liters"))
-            amount = cls._normalize_value(fields.get("amount"))
+            amount = (
+                cls._normalize_value(fields["amount"])
+                if fields.get("amount") is not None
+                else None
+            )
             distance = cls._normalize_value(trip) if trip is not None else None
         except ReadingError as err:
             raise ReadingError("invalid_refueling", "Invalid receipt values") from err
         if (
             liters <= 0
-            or Decimal(str(amount)).normalize().as_tuple().exponent < -2
-            or not isinstance(fuel_type, str)
-            or not 1 <= len(fuel_type.strip()) <= 255
-            or not math.isfinite(amount / liters)
+            or (odometer is None and distance is None)
+            or (
+                amount is not None
+                and (
+                    Decimal(str(amount)).normalize().as_tuple().exponent < -2
+                    or not math.isfinite(amount / liters)
+                )
+            )
+            or (
+                fuel_type is not None
+                and (
+                    not isinstance(fuel_type, str)
+                    or not 1 <= len(fuel_type.strip()) <= 255
+                )
+            )
         ):
             raise ReadingError("invalid_refueling", "Invalid receipt values")
         return FuelReading(
-            point, odometer, liters, amount, fuel_type.strip(), trip_distance=distance
+            point,
+            odometer,
+            liters,
+            amount,
+            fuel_type.strip() if fuel_type else None,
+            trip_distance=distance,
         )
 
     def _make_replacement(
@@ -162,34 +245,57 @@ class FuelMeter(BaseMeter[FuelReading]):
         return self._make_reading(value, timestamp, fields)
 
     @staticmethod
-    def _derive_readings(readings: list[FuelReading]) -> list[FuelReading]:
-        """Rebuild trip distances, running totals and weighted consumption and prices."""
+    def _derive_readings(
+        readings: list[FuelReading], *, require_distance: set[datetime] | None = None
+    ) -> list[FuelReading]:
+        """Rebuild measurements, requiring a resolvable trip for new or edited purchases."""
         resolved = []
         total_liters = Decimal(0)
         total_amount = Decimal(0)
         total_distance = Decimal(0)
         covered_liters = Decimal(0)
+        priced_liters = Decimal(0)
+        priced_distance = Decimal(0)
         covered_amount = Decimal(0)
         for reading in readings:
             distance = reading.trip_distance
-            if distance is None and resolved and reading.liters is not None:
+            if (
+                distance is None
+                and reading.liters is not None
+                and reading.value is not None
+                and resolved
+                and resolved[-1].value is not None
+            ):
                 distance = float(
                     Decimal(str(reading.value)) - Decimal(str(resolved[-1].value))
                 )
-            if reading.liters is not None and reading.amount is not None:
+            if reading.liters is not None:
+                if (
+                    distance is None
+                    and require_distance
+                    and reading.timestamp in require_distance
+                ):
+                    raise ReadingError(
+                        "invalid_refueling", "A trip distance is required"
+                    )
                 liters = Decimal(str(reading.liters))
-                amount = Decimal(str(reading.amount))
                 total_liters += liters
-                total_amount += amount
-                if distance is not None and distance > 0:
+                if distance:
                     total_distance += Decimal(str(distance))
                     covered_liters += liters
-                    covered_amount += amount
+                if reading.amount is not None:
+                    amount = Decimal(str(reading.amount))
+                    total_amount += amount
+                    priced_liters += liters
+                    if distance:
+                        priced_distance += Decimal(str(distance))
+                        covered_amount += amount
+            has_cost = reading.amount is not None or reading.liters is None
             item = replace(
                 reading,
                 distance=distance,
                 total_liters=float(total_liters),
-                total_amount=float(total_amount),
+                total_amount=float(total_amount) if has_cost else None,
                 total_distance=float(total_distance),
                 average_consumption=(
                     float(covered_liters * 100 / total_distance)
@@ -197,11 +303,13 @@ class FuelMeter(BaseMeter[FuelReading]):
                     else None
                 ),
                 average_price_per_liter=(
-                    float(total_amount / total_liters) if total_liters else None
+                    float(total_amount / priced_liters)
+                    if has_cost and priced_liters
+                    else None
                 ),
                 average_cost_per_100km=(
-                    float(covered_amount * 100 / total_distance)
-                    if total_distance
+                    float(covered_amount * 100 / priced_distance)
+                    if has_cost and priced_distance
                     else None
                 ),
             )
@@ -209,7 +317,7 @@ class FuelMeter(BaseMeter[FuelReading]):
                 math.isfinite(value)
                 for value in (
                     item.total_liters,
-                    item.total_amount,
+                    item.total_amount or 0,
                     item.total_distance,
                     item.consumption or 0,
                     item.cost_per_100km or 0,
@@ -225,12 +333,20 @@ class FuelMeter(BaseMeter[FuelReading]):
         return resolved
 
     @classmethod
-    def parse_readings(cls, items: list[dict[str, Any]]) -> list[FuelReading]:
-        """Validate a complete import or stored timeline and recompute all derived values."""
+    def parse_readings(
+        cls, items: list[dict[str, Any]], *, require_distance: bool = False
+    ) -> list[FuelReading]:
+        """Restore saved receipts or validate a new history with all trips resolvable."""
         readings = [
-            cls._make_reading(item["value"], item["timestamp"], item) for item in items
+            cls._make_reading(item.get("value"), item["timestamp"], item)
+            for item in items
         ]
-        return cls._derive_readings(validate_readings(readings))
+        return cls._derive_readings(
+            validate_readings(readings),
+            require_distance={item.timestamp for item in readings}
+            if require_distance
+            else None,
+        )
 
     async def async_load(self) -> None:
         """Restore original receipts and derive their chronological measurements."""
@@ -242,16 +358,70 @@ class FuelMeter(BaseMeter[FuelReading]):
         except (KeyError, TypeError, ValueError):
             _LOGGER.exception("Invalid refuelings for %s", self.name)
 
-    async def async_import_readings(self, items: list[dict[str, Any]]) -> None:
-        """Initialize an empty vehicle with a single atomic write of validated receipts."""
-        async with self._lock:
-            if self._readings:
-                raise ReadingError("invalid_import", "Vehicle already has readings")
-            await self._async_store_readings(self.parse_readings(items))
+    def _merge_readings(
+        self, items: list[dict[str, Any]]
+    ) -> tuple[list[FuelReading], dict[str, int]]:
+        """Fill absent inputs once per receipt and validate the combined history."""
+        incoming = self.parse_readings(items)
+        by_day: dict[date, list[FuelReading]] = defaultdict(list)
+        for item in self._readings:
+            by_day[dt_util.as_local(item.timestamp).date()].append(item)
+        merged = {item.timestamp: item for item in self._readings}
+        matched: set[datetime] = set()
+        added: set[datetime] = set()
+        updated = 0
+        for item in incoming:
+            day = dt_util.as_local(item.timestamp).date()
+            day_readings = by_day[day]
+            stored = _match_receipt(
+                [row for row in day_readings if row.timestamp not in matched], item
+            )
+            if stored is not None:
+                matched.add(stored.timestamp)
+                missing = {
+                    key: getattr(item, key)
+                    for key in ("value", "trip_distance", "amount", "fuel_type")
+                    if getattr(stored, key) is None and getattr(item, key) is not None
+                }
+                if missing:
+                    merged[stored.timestamp] = replace(stored, **missing)
+                    updated += 1
+                continue
+            point = _import_timestamp(item, day_readings)
+            merged[point] = replace(item, timestamp=point)
+            insort(day_readings, merged[point], key=attrgetter("timestamp"))
+            added.add(point)
+        counts = {
+            "added": len(added),
+            "updated": updated,
+            "unchanged": len(incoming) - len(added) - updated,
+        }
+        if not added and not updated:
+            return self._readings, counts
+        ordered = validate_readings(merged.values())
+        return self._derive_readings(ordered, require_distance=added), counts
 
-    async def _async_save_readings(self, updated: list[FuelReading]) -> None:
-        """Recalculate all dependent measurements after a reading change."""
-        await self._async_store_readings(self._derive_readings(updated))
+    async def async_import_readings(
+        self, items: list[dict[str, Any]]
+    ) -> dict[str, int]:
+        """Merge a date-only export under the write lock and report added and enriched rows."""
+        async with self._lock:
+            readings, counts = await self.hass.async_add_executor_job(
+                self._merge_readings, items
+            )
+            if counts["added"] or counts["updated"]:
+                await self._async_store_readings(readings)
+            return counts
+
+    async def _async_save_readings(
+        self, updated: list[FuelReading], *, changed: datetime | None = None
+    ) -> None:
+        """Validate the submitted trip and recalculate all dependent measurements."""
+        await self._async_store_readings(
+            self._derive_readings(
+                updated, require_distance={changed} if changed else None
+            )
+        )
 
     async def _async_store_readings(self, readings: list[FuelReading]) -> None:
         """Commit a complete timeline before publishing any changes to sensors."""

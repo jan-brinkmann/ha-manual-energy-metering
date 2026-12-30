@@ -49,10 +49,10 @@ _COLUMN_ALIASES = {
     "distanz": "teil-km",
     "gesamtkosten": "kosten",
 }
-_REQUIRED = {
-    "datum",
+_REQUIRED = {"datum", "spritmenge"}
+_COLUMNS = _REQUIRED | {
     "km-stand",
-    "spritmenge",
+    "teil-km",
     "kosten",
     "währung",
     "tankart",
@@ -67,7 +67,7 @@ def _number(value: str) -> float | None:
 
 def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
     """Decode a purchase or an initial odometer reading, skipping invalidated entries."""
-    kind = row["tankart"]
+    kind = row.get("tankart") or "1"
     if kind == "0":
         return None
     if kind not in {"1", "2", "3"}:
@@ -76,19 +76,26 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
         point = datetime.strptime(row["datum"], "%d.%m.%Y").replace(
             hour=12, tzinfo=dt_util.get_default_time_zone()
         )
-        odometer = parse_csv_value(row["km-stand"].replace(",", "."))
+        odometer = _number(row.get("km-stand", ""))
         trip = _number(row.get("teil-km", ""))
         liters = _number(row["spritmenge"])
-        amount = _number(row["kosten"])
+        amount = _number(row.get("kosten", ""))
     except ValueError as err:
         raise CsvTransferError("fuel_csv_invalid", str(line)) from err
     initial = kind == "3" and not liters and not amount and not trip
-    if not initial and (not liters or amount is None):
+    if (initial and odometer is None) or (
+        not initial and (not liters or (trip is None and odometer is None))
+    ):
         raise CsvTransferError("fuel_csv_invalid", str(line))
-    if not initial and row["währung"].upper() != "EUR":
+    if (
+        not initial
+        and amount is not None
+        and row.get("währung", "EUR").upper() != "EUR"
+    ):
         raise CsvTransferError("fuel_csv_currency", str(line))
-    fuel_type = _FUEL_NAMES.get(row["kraftstoff"])
-    if fuel_type is None and (row["kraftstoff"] or not initial):
+    fuel_code = row.get("kraftstoff", "")
+    fuel_type = _FUEL_NAMES.get(fuel_code)
+    if fuel_type is None and fuel_code:
         raise CsvTransferError("fuel_csv_fuel_type", str(line))
     return {
         "timestamp": point,
@@ -101,18 +108,20 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
     }
 
 
-def parse_fuel_csv(content: str) -> list[FuelReading]:
+def parse_fuel_csv(content: str, *, existing: bool = False) -> list[FuelReading]:
     """Validate a vehicle export and assign distinct local times in odometer order.
 
-    Raise CsvTransferError before any vehicle is created if the file is invalid.
+    For an existing vehicle, defer trip validation until the stored history is available.
     """
     reader = csv.reader(io.StringIO(content, newline=""), delimiter=";", strict=True)
     rows = []
     try:
         header = [cell.strip().casefold() for cell in next(reader, [])]
         columns = [_COLUMN_ALIASES.get(key, key) for key in header]
-        if not _REQUIRED.issubset(columns) or any(
-            columns.count(key) > 1 for key in _REQUIRED | {"teil-km"}
+        if (
+            not _REQUIRED.issubset(columns)
+            or not {"km-stand", "teil-km"}.intersection(columns)
+            or any(columns.count(key) > 1 for key in _COLUMNS)
         ):
             raise CsvTransferError("fuel_csv_header", "")
         for cells in reader:
@@ -131,7 +140,14 @@ def parse_fuel_csv(content: str) -> list[FuelReading]:
     if not rows:
         raise CsvTransferError("fuel_csv_empty", "")
 
-    rows.sort(key=lambda item: (item["timestamp"], item["value"], not item["initial"]))
+    rows.sort(
+        key=lambda item: (
+            item["timestamp"],
+            item["value"] is None,
+            item["value"],
+            not item["initial"],
+        )
+    )
     previous_day = None
     minute = 0
     for item in rows:
@@ -142,12 +158,14 @@ def parse_fuel_csv(content: str) -> list[FuelReading]:
         item["timestamp"] = day + timedelta(minutes=minute)
         previous_day = day
     try:
-        return FuelMeter.parse_readings(rows)
+        return FuelMeter.parse_readings(rows, require_distance=not existing)
     except (ValueError, OverflowError) as err:
         raise CsvTransferError("fuel_csv_readings", "") from err
 
 
-def read_uploaded_fuel_csv(hass: HomeAssistant, file_id: str) -> list[dict[str, Any]]:
+def read_uploaded_fuel_csv(
+    hass: HomeAssistant, file_id: str, *, existing: bool = False
+) -> list[dict[str, Any]]:
     """Read and release the temporary upload on the executor, retaining only receipt fields."""
     try:
         with process_uploaded_file(hass, file_id) as path, path.open("rb") as file:
@@ -159,4 +177,7 @@ def read_uploaded_fuel_csv(hass: HomeAssistant, file_id: str) -> list[dict[str, 
         raise CsvTransferError(code, "") from err
     except (OSError, ValueError) as err:
         raise CsvTransferError("fuel_csv_upload", "") from err
-    return [reading.as_dict(derived=False) for reading in parse_fuel_csv(content)]
+    return [
+        reading.as_dict(derived=False)
+        for reading in parse_fuel_csv(content, existing=existing)
+    ]

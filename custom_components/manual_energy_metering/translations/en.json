@@ -229,7 +229,7 @@
         },
         "full_tank": {
           "name": "Full tank",
-          "description": "Clear this option for a partial refueling. Consumption is calculated at the next full tank."
+          "description": "Clear this option for a partial refueling. Consumption and cost per 100 km are calculated at the next full tank."
         },
         "amount": {
           "name": "Receipt total"

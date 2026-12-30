@@ -199,20 +199,23 @@ Gib Datum und Uhrzeit, die Tageskilometer und die getankte Menge in Litern ein.
 Wenn der vorherige Eintrag einen Kilometerstand enthält, genügt der aktuelle
 Kilometerstand für die Berechnung der Strecke. Manuell eingetragene Tageskilometer
 haben Vorrang. Bei Änderungen berechnet die Integration die automatischen
-Strecken neu. Für Verbrauch und Kosten pro 100 km muss die Strecke positiv sein.
+Strecken neu. Für Verbrauch und Kosten pro 100 km muss die Gesamtstrecke
+des Tankintervalls positiv sein.
 
 Das Häkchen **Vollgetankt** ist bei neuen Tankvorgängen gesetzt. Entferne es
-bei einer Teilbetankung. Der Verbrauch bleibt offen, bis du wieder volltankst.
-Dann addiert die Integration die Liter und Tageskilometer aller unmittelbar
-vorherigen Teilbetankungen und der Vollbetankung. Sie trägt den gemeinsamen
-Verbrauch bei allen diesen Tankvorgängen ein. Bei 10 L auf 100 km und
-anschließend 20 L auf 400 km ergibt das **6 L/100 km** für beide Einträge.
+bei einer Teilbetankung. Verbrauch und Kosten pro 100 km bleiben offen,
+bis du wieder volltankst. Dann addiert die Integration die Liter, Beträge
+und Tageskilometer der aufeinanderfolgenden Teilbetankungen und der
+abschließenden Vollbetankung. Sie trägt beide Werte bei allen beteiligten
+Tankvorgängen ein. Bei 10 L für 15 € auf 100 km und anschließend 20 L für
+30 € auf 400 km ergibt das **6 L/100 km** und **9 €/100 km** für beide Einträge.
 Die Liste zeigt den Füllstand in der Spalte **Voll**. Beim Bearbeiten kannst du
 das Häkchen korrigieren.
 
 Kilometerstand, Kraftstoffart und Rechnungsbetrag in Euro und Cent sind optional.
-Fehlt der Betrag, bleiben bei diesem Tankvorgang auch Literpreis, Kosten pro
-100 km, Gesamtkosten und die beiden Kostendurchschnitte leer.
+Fehlt ein Betrag, bleiben bei diesem Tankvorgang Literpreis, Gesamtkosten
+und die beiden Kostendurchschnitte leer. Die Kosten pro 100 km bleiben für
+das gesamte Tankintervall offen, bis alle Beträge vorliegen.
 
 Bei 500 km Strecke, 40 L und 68,40 € ergeben sich **8 L/100 km**
 (`40 ÷ 500 × 100`), **1,71 €/L** (`68,40 ÷ 40`) und **13,68 €/100 km**
@@ -220,7 +223,7 @@ Bei 500 km Strecke, 40 L und 68,40 € ergeben sich **8 L/100 km**
 
 Jedes Fahrzeug erhält 14 Sensoren. Sie zeigen Kilometerstand, Strecke,
 getankte Menge, Rechnungsbetrag, Kraftstoffart, Verbrauch, Literpreis und
-Kosten pro 100 km für den einzelnen Tankvorgang
+Kosten pro 100 km für jeden Tankvorgang
 sowie die **getankte Gesamtmenge**, die **Kraftstoffkosten gesamt**, die
 **gefahrenen Kilometer gesamt**, den **Durchschnittsverbrauch**, den
 **durchschnittlichen Preis pro Liter** und die **durchschnittlichen Kosten
@@ -240,8 +243,9 @@ der bisherige Durchschnitt erhalten.
 
 Für den durchschnittlichen Literpreis teilt die Integration die Gesamtkosten
 durch die Literzahl der Tankvorgänge mit bekanntem Betrag. Für die Durchschnittskosten
-pro 100 km berücksichtigt sie nur Belege mit Betrag und positiver Strecke. Sie teilt deren Kosten durch die Summe
-ihrer Tageskilometer und multipliziert das Ergebnis mit 100.
+pro 100 km zählen nur abgeschlossene Tankintervalle mit vollständigen Beträgen
+und positiver Gesamtstrecke. Die Integration teilt deren Kosten durch die Summe
+ihrer Strecken und multipliziert das Ergebnis mit 100.
 
 Die Integration berechnet die Summen und die Durchschnittswerte für jeden
 Tankzeitpunkt neu und interpoliert die Zahlenwerte dazwischen linear.

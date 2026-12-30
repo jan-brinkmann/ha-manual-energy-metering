@@ -191,19 +191,21 @@ Enter the date, time, trip distance and liters added. If the previous entry
 has an odometer reading, you can enter the current reading to calculate the
 trip distance. Manually entered distances take precedence. Inserting, editing
 or deleting a refueling recalculates automatic distances. Consumption and cost
-per 100 km require a positive distance.
+per 100 km require a positive total distance for the refueling interval.
 
 **Full tank** is checked by default. Clear it for a partial refueling.
-Consumption stays blank until the next full tank. The integration then adds
-the liters and trip distances for the consecutive partial refuelings and
-the final full tank. It assigns the same consumption to all of those entries.
-For example, 10 L over 100 km followed by 20 L over 400 km gives **6 L/100 km**
-for both entries. The **Full** column shows the checkbox. Edit the entry to
+Consumption and cost per 100 km stay blank until the next full tank. The
+integration then adds the liters, costs and trip distances for the consecutive
+partial refuelings and the final full tank. It assigns both rates to all of
+those entries. For example, 10 L for €15 over 100 km followed by 20 L for €30
+over 400 km gives **6 L/100 km** and **€9/100 km** for both entries.
+The **Full** column shows the checkbox. Edit the entry to
 change its status.
 
 The odometer, fuel type and receipt total in euros and cents are optional.
-If the amount is missing, the price per liter, cost per 100 km, total cost
-and both cost averages are blank for that refueling.
+If the amount is missing, the price per liter, total cost and both cost
+averages are blank for that refueling. Cost per 100 km stays blank for the
+entire interval until all amounts are available.
 
 For a trip of 500 km with 40 L costing €68.40, the table shows **8 L/100 km**
 (`40 ÷ 500 × 100`), **€1.71/L** (`68.40 ÷ 40`) and **€13.68/100 km**
@@ -228,9 +230,9 @@ distance and multiplies by 100. The previous average stays in effect until
 the next full tank.
 
 The average price per liter is the total cost divided by the fuel volume
-for receipts with a known amount. For the average cost per 100 km, the integration
-uses receipts with a known amount and a positive trip distance. It divides their combined cost by their
-combined distance and multiplies by 100.
+for receipts with a known amount. Average cost per 100 km uses only completed
+intervals with all amounts available and a positive total distance. The integration
+divides their combined cost by their combined distance and multiplies by 100.
 
 The integration calculates running totals and averages at each refueling
 and linearly interpolates numeric values between refuelings. History shows

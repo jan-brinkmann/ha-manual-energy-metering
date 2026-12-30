@@ -229,7 +229,7 @@
         },
         "full_tank": {
           "name": "Vollgetankt",
-          "description": "Entferne das Häkchen bei einer Teilbetankung. Der Verbrauch wird beim nächsten Volltanken berechnet."
+          "description": "Entferne das Häkchen bei einer Teilbetankung. Verbrauch und Kosten pro 100 km werden beim nächsten Volltanken berechnet."
         },
         "amount": {
           "name": "Rechnungsbetrag"

@@ -43,6 +43,7 @@ class FuelReading(Reading[float | None]):
     recorded_full_tank: bool | None = None
     distance: float | None = None
     consumption: float | None = None
+    cost_per_100km: float | None = None
     total_liters: float = 0.0
     total_amount: float | None = None
     total_distance: float = 0.0
@@ -61,13 +62,6 @@ class FuelReading(Reading[float | None]):
         if self.liters is None or self.amount is None:
             return None
         return self.amount / self.liters
-
-    @property
-    def cost_per_100km(self) -> float | None:
-        """Return the receipt cost per 100 km when a positive distance is available."""
-        if self.amount is None or not self.distance:
-            return None
-        return self.amount / self.distance * 100
 
     def as_dict(self, *, derived: bool = True) -> dict[str, Any]:
         """Serialize the original inputs and optionally the calculated measurements."""
@@ -254,7 +248,7 @@ class FuelMeter(BaseMeter[FuelReading]):
     def _derive_readings(
         readings: list[FuelReading], *, require_distance: set[datetime] | None = None
     ) -> list[FuelReading]:
-        """Rebuild measurements and backfill consumption when a full tank closes a group."""
+        """Backfill consumption and cost per 100 km when a full tank closes a group."""
         resolved = []
         total_liters = Decimal(0)
         total_amount = Decimal(0)
@@ -264,6 +258,7 @@ class FuelMeter(BaseMeter[FuelReading]):
         pending_start = 0
         pending_liters = Decimal(0)
         pending_distance: Decimal | None = Decimal(0)
+        pending_amount: Decimal | None = Decimal(0)
         priced_liters = Decimal(0)
         priced_distance = Decimal(0)
         covered_amount = Decimal(0)
@@ -280,6 +275,7 @@ class FuelMeter(BaseMeter[FuelReading]):
                     Decimal(str(reading.value)) - Decimal(str(resolved[-1].value))
                 )
             consumption = None
+            cost_per_100km = None
             if reading.liters is not None:
                 if (
                     distance is None
@@ -294,35 +290,45 @@ class FuelMeter(BaseMeter[FuelReading]):
                 pending_liters += liters
                 if distance is None:
                     pending_distance = None
-                elif pending_distance is not None:
-                    pending_distance += Decimal(str(distance))
-                if distance:
-                    total_distance += Decimal(str(distance))
-                if reading.amount is not None:
+                else:
+                    kilometers = Decimal(str(distance))
+                    total_distance += kilometers
+                    if pending_distance is not None:
+                        pending_distance += kilometers
+                if reading.amount is None:
+                    pending_amount = None
+                else:
                     amount = Decimal(str(reading.amount))
                     total_amount += amount
                     priced_liters += liters
-                    if distance:
-                        priced_distance += Decimal(str(distance))
-                        covered_amount += amount
+                    if pending_amount is not None:
+                        pending_amount += amount
             if reading.full_tank or reading.liters is None:
                 # An initial odometer reading breaks a pending group without closing it.
                 if reading.full_tank and pending_distance:
                     consumption = float(pending_liters * 100 / pending_distance)
                     covered_liters += pending_liters
                     covered_distance += pending_distance
+                    if pending_amount is not None:
+                        cost_per_100km = float(pending_amount * 100 / pending_distance)
+                        priced_distance += pending_distance
+                        covered_amount += pending_amount
                     for index in range(pending_start, len(resolved)):
                         resolved[index] = replace(
-                            resolved[index], consumption=consumption
+                            resolved[index],
+                            consumption=consumption,
+                            cost_per_100km=cost_per_100km,
                         )
                 pending_start = len(resolved) + 1
                 pending_liters = Decimal(0)
                 pending_distance = Decimal(0)
+                pending_amount = Decimal(0)
             has_cost = reading.amount is not None or reading.liters is None
             item = replace(
                 reading,
                 distance=distance,
                 consumption=consumption,
+                cost_per_100km=cost_per_100km,
                 total_liters=float(total_liters),
                 total_amount=float(total_amount) if has_cost else None,
                 total_distance=float(total_distance),

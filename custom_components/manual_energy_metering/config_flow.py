@@ -7,9 +7,11 @@ from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow
-from homeassistant.const import CONF_NAME
+from homeassistant.const import CONF_NAME, UnitOfLength
 from homeassistant.helpers import http
 from homeassistant.helpers.selector import (
+    FileSelector,
+    FileSelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     SelectSelector,
@@ -37,6 +39,7 @@ from .const import (
     DEFAULT_VISION_MODEL,
     DEFAULT_VISION_PROMPT,
     DOMAIN,
+    METER_TYPE_FUEL,
     METER_TYPE_GAS,
     METER_TYPE_WATER,
     METER_TYPES,
@@ -55,6 +58,7 @@ from .csv_transfer import (
     parse_meter_csv,
     validate_meter_name,
 )
+from .fuel_csv import read_uploaded_fuel_csv
 from .panel import async_register_import_ui
 from .vision import VisionError, chat_completions_url, normalize_vision_url
 
@@ -187,11 +191,14 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_manual(
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Collect the meter name and type for an empty meter."""
+        """Choose the vehicle import or the unit and settings for a utility meter."""
         if user_input is not None:
             self._import_readings = None
             self._import_statistics = None
             self._meter_data = user_input
+            if user_input[CONF_METER_TYPE] == METER_TYPE_FUEL:
+                self._meter_data[CONF_UNIT] = UnitOfLength.KILOMETERS
+                return await self.async_step_fuel_import()
             return await self.async_step_unit()
 
         return self.async_show_form(
@@ -208,6 +215,40 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
                     ),
                 }
             ),
+        )
+
+    async def async_step_fuel_import(
+        self, user_input: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Optionally import a vehicle's receipts before creating its config entry."""
+        errors: dict[str, str] = {}
+        line = ""
+        if user_input is not None:
+            file_id = user_input.get("fuel_csv")
+            if not file_id:
+                return await self._async_create_meter()
+            try:
+                self._import_readings = await self.hass.async_add_executor_job(
+                    read_uploaded_fuel_csv, self.hass, file_id
+                )
+            except CsvTransferError as err:
+                errors["fuel_csv"] = err.code
+                line = str(err)
+            else:
+                return await self._async_create_meter()
+
+        return self.async_show_form(
+            step_id="fuel_import",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional("fuel_csv"): FileSelector(
+                        FileSelectorConfig(accept=".csv,text/csv")
+                    ),
+                }
+            ),
+            errors=errors,
+            description_placeholders={"line": line},
+            last_step=True,
         )
 
     async def async_step_import_csv(
@@ -360,11 +401,29 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_vehicle(
+        self, user_input: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Rename a vehicle while keeping its stored receipts and sensor IDs."""
+        entry = self._get_reconfigure_entry()
+        if user_input is not None:
+            await self.async_set_unique_id(entry.unique_id)
+            self._abort_if_unique_id_mismatch()
+            return self.async_update_reload_and_abort(
+                entry, title=user_input[CONF_NAME], data_updates=user_input
+            )
+        return self.async_show_form(
+            step_id="vehicle",
+            data_schema=vol.Schema({vol.Required(CONF_NAME, default=entry.title): str}),
+        )
+
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Update one meter's photo recognition and gas conversion settings."""
+        """Route vehicle renames or update a utility meter's settings."""
         entry = self._get_reconfigure_entry()
+        if entry.data[CONF_METER_TYPE] == METER_TYPE_FUEL:
+            return await self.async_step_vehicle(user_input)
         is_gas = entry.data.get(CONF_METER_TYPE) == METER_TYPE_GAS
         errors: dict[str, str] = {}
         if user_input is not None:

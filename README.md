@@ -53,6 +53,7 @@ In a German-language Home Assistant interface, the integration is displayed as
 | Electricity | `cal`, `Gcal`, `GJ`, `GWh`, `J`, `kcal`, `kJ`, `kWh`, `Mcal`, `MJ`, `mWh`, `MWh`, `thm`, `TWh`, `Wh` | Main electricity meter for consumption and/or feed-in, PV generation |
 | Gas | `CCF`, `ft³`, `L`, `MCF`, `m³`, plus all the electricity units above | Gas heating, district heating station |
 | Water | `CCF`, `ft³`, `gal`, `L`, `MCF`, `m³` | Main water meter, garden water meter |
+| Vehicle | `km`, `L`, `€`, `L/100 km`, `€/L` | Refueling a car with a combustion engine |
 
 `gal` denotes US gallons and `thm` denotes US therms.
 
@@ -175,6 +176,95 @@ The actions `manual_energy_metering.add_reading` and
 `manual_energy_metering.delete_reading` are also available under
 **Developer tools > Actions** and can be used in automations. Deleting a
 reading requires its exact stored timestamp.
+
+### Track refuelings
+
+Select **Vehicle (refueling)** when creating an entry and give the car a name.
+The next step lets you upload your refueling history as a CSV file. Leave the
+file field empty to start with an empty vehicle.
+
+Use the vehicle's gear icon to add, edit or delete refuelings. To enter a
+refueling on your dashboard, select the vehicle's odometer in the
+**Manual Energy Metering** card.
+
+Enter the date, time, odometer reading, liters added, receipt total in euros
+and cents, and fuel type. Choose a grade such as Super E5, Super E10,
+Super Plus or Diesel, or enter your own.
+
+The trip distance is optional. Leave it blank to use the difference from the
+previous odometer reading. Inserting, editing or deleting a refueling
+recalculates automatic distances. Manually entered distances take precedence.
+The first refueling has no distance or consumption value unless you enter a
+trip distance. Consumption and cost per 100 km require a positive distance.
+
+For a trip of 500 km with 40 L costing €68.40, the table shows **8 L/100 km**
+(`40 ÷ 500 × 100`), **€1.71/L** (`68.40 ÷ 40`) and **€13.68/100 km**
+(`68.40 ÷ 500 × 100`).
+
+Each vehicle has 14 sensors for the odometer, trip distance, fuel volume,
+receipt total, fuel type, consumption, price per liter, cost per 100 km,
+**total fuel volume**,
+**total fuel cost**, **total distance driven**, **average fuel consumption**,
+**average price per liter** and **average cost per 100 km**.
+
+After updating and restarting Home Assistant, the integration automatically
+adds the new sensors to existing vehicles and builds their full history
+from the saved refuelings.
+
+Total distance adds up the entered and calculated trip distances from the
+first refueling onward. All receipts contribute to total fuel volume and cost.
+The average consumption uses only refuelings with a positive trip distance.
+The integration divides their combined liters by their combined distance and
+multiplies by 100. For 10 L over 100 km and 20 L over 400 km, the weighted
+average is **6 L/100 km** (`30 ÷ 500 × 100`).
+
+The average price per liter is the total cost divided by the total fuel
+volume. For the average cost per 100 km, the integration uses only receipts
+with a positive trip distance. It divides their combined cost by their
+combined distance and multiplies by 100.
+
+The integration calculates running totals and averages at each refueling
+and linearly interpolates numeric values between refuelings. History shows
+the odometer and running totals at the end of each hour and time-weighted
+hourly averages for the other numeric measurements. Fuel type changes at the
+time of refueling and follows Home Assistant Recorder's state retention period.
+The management table shows every refueling with its exact timestamp and
+calculated values.
+
+For automations, use `manual_energy_metering.add_refueling` with
+`config_entry_id`, `timestamp`, `odometer`, `liters`, `amount`, `fuel_type`
+and optional `trip_distance`. Adding a refueling at the same timestamp
+replaces the previous entry. Use `manual_energy_metering.delete_reading`
+with the stored timestamp to remove it.
+
+### Import refuelings from CSV
+
+In the **Import refuelings** step, select a semicolon-separated UTF-8 file.
+Use a decimal comma or point and enter the costs in EUR. The file may contain
+additional columns.
+
+```csv
+Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff
+23.02.2010;1500;500;40,00;68,40;EUR;1;7
+03.02.2010;1000;;;;EUR;3;7
+```
+
+The import reads the date (`Datum`, `DD.MM.YYYY`), odometer (`Km-Stand`),
+trip distance (`Teil-Km`), fuel volume (`Spritmenge`), cost (`Kosten`),
+currency (`Währung`), refueling type (`Tankart`) and fuel code (`Kraftstoff`).
+You can also use `Tachostand`, `Distanz` and `Gesamtkosten` for the odometer,
+distance and cost. The integration calculates missing distances from the
+odometer and derives consumption and price per liter from the receipts.
+
+Full and partial refuelings (`1` and `2`) are imported individually. An initial
+refueling (`3`) without a volume or cost supplies the starting odometer reading.
+The import skips invalidated entries (`0`). For example, fuel codes `7` and
+`20` represent Super and E10.
+
+The file contains dates only. The first entry on each date receives a timestamp
+of noon in Home Assistant's time zone. Further entries on the same day follow
+one minute apart in odometer order. If an import fails, correct the file and
+upload it again.
 
 ### Convert gas volume and energy
 

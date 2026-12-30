@@ -25,9 +25,68 @@ add_reading:
       selector:
         datetime:
 
+add_refueling:
+  name: Add refueling
+  description: Record or correct a vehicle's refueling at the specified time.
+  fields:
+    config_entry_id:
+      name: Vehicle
+      required: true
+      selector:
+        config_entry:
+          integration: manual_energy_metering
+    timestamp:
+      name: Date and time
+      required: true
+      selector:
+        datetime:
+    odometer:
+      name: Odometer
+      required: true
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+          unit_of_measurement: km
+    trip_distance:
+      name: Trip distance
+      description: Leave blank to use the difference from the previous odometer reading.
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+          unit_of_measurement: km
+    liters:
+      name: Fuel volume
+      required: true
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+          unit_of_measurement: L
+    amount:
+      name: Receipt total
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+          unit_of_measurement: €
+    fuel_type:
+      name: Fuel type
+      required: true
+      selector:
+        select:
+          options: ["Super E5", "Super E10", "Super Plus", "Diesel", "HVO100", "LPG", "E85"]
+          custom_value: true
+
 delete_reading:
   name: Delete meter reading
-  description: Delete a reading and update only affected interpolated statistics.
+  description: Delete a meter reading or refueling and update the affected history.
   fields:
     config_entry_id:
       name: Meter

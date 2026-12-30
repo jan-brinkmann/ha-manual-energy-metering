@@ -45,6 +45,8 @@ from .const import (
     SECONDARY_UNIT_ID_SUFFIXES,
 )
 from .csv_transfer import meter_unit_class
+from .fuel import FuelMeter
+from .fuel_sensor import FUEL_SENSORS, FuelSensor
 from .meter import ManualEnergyMetering
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,8 +58,11 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up the meter sensors and reconcile optional secondary units."""
-    meter: ManualEnergyMetering = entry.runtime_data
+    """Set up vehicle sensors or reconcile the utility meter's secondary units."""
+    meter: ManualEnergyMetering | FuelMeter = entry.runtime_data
+    if isinstance(meter, FuelMeter):
+        async_add_entities([FuelSensor(meter, item) for item in FUEL_SENSORS])
+        return
     platform = async_get_current_platform()
     registry = er.async_get(hass)
 

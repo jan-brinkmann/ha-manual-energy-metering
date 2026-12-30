@@ -28,8 +28,9 @@ _CARD_RESOURCE_REGISTERED = "_card_resource_registered"
 
 def _frontend_asset_url(filename: str) -> str:
     """Return an asset URL which changes whenever the file content changes."""
-    digest = hashlib.sha256((_FRONTEND_DIR / filename).read_bytes()).hexdigest()
-    return f"{PANEL_URL}/{filename}?v={digest[:12]}"
+    digest = hashlib.sha256((_FRONTEND_DIR / filename).read_bytes())
+    digest.update((_FRONTEND_DIR / "fuel.js").read_bytes())
+    return f"{PANEL_URL}/{filename}?v={digest.hexdigest()[:12]}"
 
 
 def _get_lovelace_resources(hass: HomeAssistant) -> Any:

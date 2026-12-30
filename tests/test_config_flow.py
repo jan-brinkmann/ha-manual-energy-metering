@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 try:
+    from homeassistant.components.file_upload import FileUploadData
+    from homeassistant.components.http import KEY_HASS, KEY_HASS_USER
     from homeassistant.config_entries import (
         SOURCE_RECONFIGURE,
         SOURCE_USER,
@@ -19,9 +23,6 @@ try:
         ConfigFlowResult,
     )
     from homeassistant.core import HomeAssistant
-    from aiohttp import web
-    from aiohttp.test_utils import make_mocked_request
-    from homeassistant.components.http import KEY_HASS, KEY_HASS_USER
     from homeassistant.helpers.config_validation import custom_serializer
     try:
         from probatio import to_field_list as convert
@@ -44,6 +45,10 @@ except ModuleNotFoundError as err:
     if err.name != "homeassistant":
         raise
     raise unittest.SkipTest("Home Assistant is required for config flow tests") from err
+
+# Import HTTP test dependencies only after the Home Assistant availability check.
+from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 
 
 def _form_value(form: ConfigFlowResult, name: str) -> Any:
@@ -100,6 +105,112 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
                 DOMAIN,
                 context={"source": SOURCE_RECONFIGURE, "entry_id": self.entry.entry_id},
             )
+
+    async def test_vehicle_creation_and_rename(self) -> None:
+        """Create a vehicle without utility settings and preserve its ID on rename."""
+        with (
+            patch(
+                "homeassistant.config_entries._async_get_flow_handler",
+                return_value=ManualEnergyMeteringConfigFlow,
+            ),
+            patch(
+                "homeassistant.config_entries._support_single_config_entry_only",
+                return_value=False,
+            ),
+            patch.object(self.entries, "async_setup"),
+            patch.object(self.entries, "async_forward_entry_setups"),
+        ):
+            menu = await self.entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+            flow_id = menu["flow_id"]
+            await self.entries.flow.async_configure(flow_id, {"next_step_id": "manual"})
+            upload = await self.entries.flow.async_configure(
+                flow_id, {"name": "Car", "meter_type": "fuel"}
+            )
+            self.assertEqual(upload["step_id"], "fuel_import")
+            result = await self.entries.flow.async_configure(flow_id, {})
+            self.assertEqual(result["type"], "create_entry")
+            self.entry = result["result"]
+            self.assertEqual(self.entry.data["unit"], "km")
+            await async_setup_entry(self.hass, self.entry)
+            meter = self.entry.runtime_data
+            await meter.async_add_reading(
+                100, datetime(2026, 1, 1, tzinfo=UTC),
+                fields={"liters": 20, "amount": 30, "fuel_type": "Diesel"},
+            )
+            form = await self._open_form()
+            self.assertEqual(form["step_id"], "vehicle")
+            await self.entries.flow.async_configure(form["flow_id"], {"name": "My car"})
+            await async_setup_entry(self.hass, self.entry)
+            self.assertEqual(self.entry.runtime_data.name, "My car")
+            self.assertEqual(self.entry.runtime_data.readings, meter.readings)
+
+    async def test_vehicle_csv_import(self) -> None:
+        """Retry an invalid upload, import a vehicle and reload its complete history."""
+        uploads = self.hass.data["file_upload"] = FileUploadData(
+            Path(self.enterContext(TemporaryDirectory())), {}
+        )
+
+        def upload(content: str) -> str:
+            """Register a temporary CSV using the same file ID as the file selector."""
+            file_id = uuid4().hex
+            uploads.files[file_id] = "fuel.csv"
+            uploads.file_dir(file_id).mkdir()
+            uploads.file_path(file_id).write_text(content, encoding="utf-8-sig")
+            return file_id
+
+        header = "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff;Bemerkung\n"
+        with (
+            patch(
+                "homeassistant.config_entries._async_get_flow_handler",
+                return_value=ManualEnergyMeteringConfigFlow,
+            ),
+            patch(
+                "homeassistant.config_entries._support_single_config_entry_only",
+                return_value=False,
+            ),
+            patch.object(self.entries, "async_setup"),
+            patch.object(self.entries, "async_forward_entry_setups"),
+        ):
+            menu = await self.entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+            flow_id = menu["flow_id"]
+            await self.entries.flow.async_configure(flow_id, {"next_step_id": "manual"})
+            form = await self.entries.flow.async_configure(
+                flow_id, {"name": "Car", "meter_type": "fuel"}
+            )
+            self.assertEqual(form["step_id"], "fuel_import")
+            invalid = upload(header + "01.03.2025;1300;300;20;40;USD;1;7;\n")
+            retry = await self.entries.flow.async_configure(flow_id, {"fuel_csv": invalid})
+            self.assertEqual(retry["errors"], {"fuel_csv": "fuel_csv_currency"})
+            self.assertEqual(retry["description_placeholders"]["line"], "2")
+            self.assertFalse(uploads.has_file(invalid))
+            valid = upload(
+                header
+                + '01.03.2025;1500;200;10,5;17,20;EUR;1;20;"ignored; text"\n'
+                + "01.03.2025;1300;;20,00;40;EUR;2;7;\n"
+                + "01.02.2025;1000;;;;EUR;3;7;\n"
+            )
+            result = await self.entries.flow.async_configure(flow_id, {"fuel_csv": valid})
+            self.assertEqual(result["type"], "create_entry")
+            entry = result["result"]
+            self.assertFalse(uploads.has_file(valid))
+            self.assertNotIn("fuel_csv", entry.data)
+            self.assertNotIn("ignored", str(entry.data))
+            await async_setup_entry(self.hass, entry)
+            self.assertNotIn("_imported_readings", entry.data)
+            readings = entry.runtime_data.readings
+            self.assertEqual([item.value for item in readings], [1000, 1300, 1500])
+            self.assertEqual(readings[2].timestamp - readings[1].timestamp, timedelta(minutes=1))
+            self.assertIsNone(readings[0].liters)
+            self.assertIsNone(readings[0].price_per_liter)
+            self.assertEqual(readings[1].distance, 300)
+            self.assertEqual(readings[1].fuel_type, "Super")
+            self.assertEqual(readings[2].fuel_type, "E10")
+            self.assertEqual(readings[2].total_liters, 30.5)
+            self.assertEqual(readings[2].total_amount, 57.20)
+            self.assertEqual(readings[2].total_distance, 500)
+            self.assertEqual(readings[2].average_consumption, 6.1)
+            await async_setup_entry(self.hass, entry)
+            self.assertEqual(entry.runtime_data.readings, readings)
 
     async def test_cleared_address_stays_empty_on_reopen(self) -> None:
         """Persist the cleared address when the dialog omits the empty field."""

@@ -472,7 +472,7 @@ def _parse_reading_rows(rows: list[list[str]]) -> MeterCsv:
         readings.append(
             CsvReading(
                 timestamp=_parse_timestamp(timestamp_text),
-                value=_parse_value(value_text),
+                value=parse_csv_value(value_text),
             )
         )
 
@@ -558,7 +558,7 @@ def _parse_statistics_rows(
                 "Statistics rows must describe one complete UTC hour.",
             )
         state_text = row[7].strip()
-        change = _parse_value(row[8].strip())
+        change = parse_csv_value(row[8].strip())
         original_change_text = row[10].strip() if has_original_change else ""
         original_change = (
             _parse_finite_number(original_change_text)
@@ -576,7 +576,7 @@ def _parse_statistics_rows(
             CsvStatisticsHour(
                 start=start,
                 end=end,
-                state=_parse_value(state_text) if state_text else None,
+                state=parse_csv_value(state_text) if state_text else None,
                 change=change,
                 sum=_parse_finite_number(row[9].strip()),
                 original_change=original_change,
@@ -842,7 +842,7 @@ def _as_utc_hour(value: datetime) -> datetime:
     return timestamp
 
 
-def _parse_value(value: str) -> float:
+def parse_csv_value(value: str) -> float:
     """Parse one locale-independent, finite, non-negative meter value."""
     parsed = _parse_finite_number(value)
     if parsed < 0:
@@ -868,4 +868,4 @@ def _parse_finite_number(value: str) -> float:
 
 def _validated_value(value: float) -> float:
     """Validate a programmatically supplied non-negative statistic value."""
-    return _parse_value(repr(float(value)))
+    return parse_csv_value(repr(float(value)))

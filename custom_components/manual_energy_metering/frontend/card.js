@@ -1,3 +1,5 @@
+import { fuelTranslations, parseFuelFields, renderFuelFields } from "./fuel.js";
+
 const DOMAIN = "manual_energy_metering";
 const STATIC_URL = `/${DOMAIN}_static`;
 const CARD_TAG = "manual-energy-metering-card";
@@ -47,7 +49,7 @@ const DEFAULT_CONFIG = {
 const TRANSLATIONS = {
   en: {
     cardName: "Manual Energy Metering",
-    cardDescription: "Enter a dated meter reading directly from a dashboard.",
+    cardDescription: "Enter meter readings and refuelings directly from a dashboard.",
     fallbackName: "Manual meter",
     meterReading: "Meter reading",
     readingDate: "Reading date and time",
@@ -138,7 +140,7 @@ const TRANSLATIONS = {
   de: {
     cardName: "Manuelle Energiemessung",
     cardDescription:
-      "Einen datierten Zählerstand direkt über ein Dashboard erfassen.",
+      "Zählerstände und Tankvorgänge direkt im Dashboard erfassen.",
     fallbackName: "Manueller Zähler",
     meterReading: "Zählerstand",
     readingDate: "Ablesedatum und Uhrzeit",
@@ -265,7 +267,7 @@ function normalizeConfig(config) {
 }
 
 /**
- * Identify the primary sensor through its reading-card metadata.
+ * Identify a vehicle odometer or a primary utility sensor through its card metadata.
  *
  * @param {object | undefined} state Home Assistant entity state.
  * @returns {boolean} Whether the sensor represents a primary meter.
@@ -273,7 +275,8 @@ function normalizeConfig(config) {
 function isPrimaryMeter(state) {
   return Boolean(
     state?.entity_id?.startsWith("sensor.") &&
-      String(state.attributes?.statistic_id ?? "").startsWith(`${DOMAIN}:`)
+      (String(state.attributes?.statistic_id ?? "").startsWith(`${DOMAIN}:`) ||
+        (state.attributes?.meter_type === "fuel" && Array.isArray(state.attributes.fuel_types)))
   );
 }
 
@@ -397,7 +400,7 @@ class ManualEnergyMeteringCardEditor extends HTMLElement {
   }
 }
 
-/** Enter meter readings and optionally recognize them from photographs. */
+/** Enter refuelings or meter readings with optional meter photo recognition. */
 class ManualEnergyMeteringCard extends HTMLElement {
   /**
    * Create the configuration editor requested by Lovelace.
@@ -422,6 +425,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._formValue = "";
+    this._fuelDraft = {};
     this._valueDirty = false;
     this._formTimestamp = "";
     this._timestampDirty = false;
@@ -531,6 +535,9 @@ class ManualEnergyMeteringCard extends HTMLElement {
    * @returns {number} Suggested card height in Lovelace rows.
    */
   getCardSize() {
+    if (this._isFuel) {
+      return 10;
+    }
     if (!this._config?.show_photo_buttons) {
       return 7;
     }
@@ -557,9 +564,15 @@ class ManualEnergyMeteringCard extends HTMLElement {
     return languageFor(this._hass);
   }
 
+  /** @returns {boolean} Whether the selected sensor is a vehicle odometer. */
+  get _isFuel() {
+    return this._hass?.states?.[this._config?.entity]?.attributes?.meter_type === "fuel";
+  }
+
   /** @returns {object} Translation dictionary for the active language. */
   get _t() {
-    return TRANSLATIONS[this._language];
+    const base = TRANSLATIONS[this._language];
+    return this._isFuel ? fuelTranslations(base, this._language) : base;
   }
 
   /** @returns {string} Locale used for localized values and dates. */
@@ -699,6 +712,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
 
   /** Reset input and recognition state after a successful submission. */
   _resetForm() {
+    this._fuelDraft = {};
     this._valueDirty = false;
     this._formValue = this._prefilledReading();
     this._formTimestamp = this._hass
@@ -775,7 +789,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
     const showLastReading = this._config.show_last_reading;
     const showLastReadingTimestamp =
       this._config.show_last_reading_timestamp;
-    const showPhotoButtons = this._config.show_photo_buttons;
+    const showPhotoButtons = this._config.show_photo_buttons && !this._isFuel;
     const available = Boolean(
       data.state && data.state.state !== "unavailable"
     );
@@ -827,6 +841,9 @@ class ManualEnergyMeteringCard extends HTMLElement {
                 value="${this._escapeAttribute(this._formValue)}"
               />
             </label>
+            ${this._isFuel
+              ? renderFuelFields(this, data.state.attributes.fuel_types, this._fuelDraft)
+              : ""}
             <div class="form-actions">
               <div class="reading-actions">
                 ${
@@ -864,6 +881,11 @@ class ManualEnergyMeteringCard extends HTMLElement {
 
     const form = this.shadowRoot.querySelector("#reading-form");
     form?.addEventListener("submit", (event) => this._submit(event));
+    if (this._isFuel) {
+      form.addEventListener("input", (event) => {
+        this._fuelDraft[event.target.id] = event.target.value;
+      });
+    }
     this.shadowRoot
       .querySelector("#current-timestamp")
       ?.addEventListener("click", () => this._setCurrentTimestamp());
@@ -1465,6 +1487,9 @@ class ManualEnergyMeteringCard extends HTMLElement {
    * @returns {string} Icon HTML or an empty string.
    */
   _renderMeterTypeIcon(meterType) {
+    if (meterType === "fuel") {
+      return '<ha-icon class="meter-type-icon" icon="mdi:gas-station" aria-hidden="true"></ha-icon>';
+    }
     const filename = METER_ICONS[meterType];
     if (!filename) {
       return "";
@@ -2326,6 +2351,11 @@ class ManualEnergyMeteringCard extends HTMLElement {
       return;
     }
 
+    const fields = this._isFuel ? parseFuelFields(this) : {};
+    if (!fields) {
+      this._setMessage(this._t.invalid_refueling, "error");
+      return;
+    }
     this._setBusy(true);
     try {
       this._lastResult = await this._hass.callWS({
@@ -2333,6 +2363,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
         entity_id: this._config.entity,
         value,
         timestamp,
+        ...fields,
       });
       this._resetForm();
       this._busy = false;

@@ -1,0 +1,570 @@
+"""Verify refueling calculations, persistence and dated vehicle sensor history."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import unittest
+from datetime import UTC, datetime, timedelta
+from tempfile import TemporaryDirectory
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+try:
+    from homeassistant import loader
+    from homeassistant.bootstrap import async_from_config_dict
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.history import get_significant_states
+    from homeassistant.components.recorder.statistics import statistics_during_period
+    from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers import entity_platform, entity_registry
+
+    from custom_components import manual_energy_metering as integration
+    from custom_components.manual_energy_metering import sensor as sensor_platform
+    from custom_components.manual_energy_metering.const import DOMAIN
+    from custom_components.manual_energy_metering.csv_transfer import CsvTransferError
+    from custom_components.manual_energy_metering.fuel import FuelMeter
+    from custom_components.manual_energy_metering.fuel_csv import parse_fuel_csv
+    from custom_components.manual_energy_metering.fuel_history import _hourly_value
+    from custom_components.manual_energy_metering.interpolation import Reading
+    from custom_components.manual_energy_metering.meter import ReadingError
+    from custom_components.manual_energy_metering.websocket_api import (
+        _meter_payload,
+        websocket_card_add_reading,
+        websocket_update_reading,
+    )
+except ModuleNotFoundError as err:
+    if err.name != "homeassistant":
+        raise
+    raise unittest.SkipTest("Home Assistant is required for vehicle tests") from err
+
+_DATA = {"meter_id": "car", "meter_type": "fuel", "unit": "km"}
+_RECEIPT = {"liters": 40, "amount": 68.40, "fuel_type": "Super E5"}
+_START = datetime(2026, 1, 1, tzinfo=UTC)
+_HOUR = timedelta(hours=1)
+
+
+class FuelCsvTests(unittest.TestCase):
+    """Verify vehicle export parsing independently of the upload dialog."""
+
+    def test_local_dates_and_column_aliases(self) -> None:
+        """Retain same-day purchases in mileage order and ignore unrelated columns."""
+        content = (
+            "Kraftstoff;Datum;Tachostand;Distanz;Spritmenge;Gesamtkosten;Währung;Tankart;Verbrauch\n"
+            "26;31.03.2024;1400;120;12.50;20,25;EUR;1;999\n"
+            "1;31.03.2024;1300;300;24;36;EUR;2;999\n"
+            "7;30.03.2024;1000;0;0;0;EUR;3;\n"
+            "7;29.03.2024;800;;30;45;EUR;0;\n"
+        )
+        with patch(
+            "homeassistant.util.dt.get_default_time_zone",
+            return_value=ZoneInfo("Europe/Berlin"),
+        ):
+            start, first, second = parse_fuel_csv(content)
+        self.assertEqual(start.timestamp, datetime(2024, 3, 30, 11, tzinfo=UTC))
+        self.assertEqual(first.timestamp, datetime(2024, 3, 31, 10, tzinfo=UTC))
+        self.assertEqual(second.timestamp, first.timestamp + timedelta(minutes=1))
+        self.assertEqual(first.fuel_type, "Diesel")
+        self.assertEqual(second.fuel_type, "HVO100")
+        self.assertEqual(second.total_distance, 420)
+        self.assertEqual(second.total_amount, 56.25)
+        self.assertIsNone(start.cost_per_100km)
+        self.assertAlmostEqual(second.cost_per_100km, 20.25 / 120 * 100)
+        self.assertIsNone(start.average_price_per_liter)
+        self.assertIsNone(start.average_cost_per_100km)
+        self.assertAlmostEqual(second.average_price_per_liter, 56.25 / 36.5)
+        self.assertAlmostEqual(second.average_cost_per_100km, 5625 / 420)
+        self.assertEqual(first.consumption, 8)
+        self.assertAlmostEqual(second.average_consumption, 3650 / 420)
+
+    def test_invalid_export(self) -> None:
+        """Reject an invalid file atomically, including a bad row after a valid one."""
+        header = "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff\n"
+        first = "01.03.2025;1000;100;10;20;EUR;1;7\n"
+        for row, code in (
+            ("31.02.2025;1200;200;10;20;EUR;1;7", "fuel_csv_invalid"),
+            ("02.03.2025;1200;200;10;20;EUR;1;999", "fuel_csv_fuel_type"),
+            ("02.03.2025;1200;200;10;20;CHF;1;7", "fuel_csv_currency"),
+            ("02.03.2025;1200;200;10;20;EUR;1", "fuel_csv_invalid"),
+            ("02.03.2025;1200;200;10;20,999;EUR;1;7", "fuel_csv_readings"),
+            ("02.03.2025;900;200;10;20;EUR;1;7", "fuel_csv_readings"),
+        ):
+            with self.subTest(row=row), self.assertRaises(CsvTransferError) as error:
+                parse_fuel_csv(header + first + row)
+            self.assertEqual(error.exception.code, code)
+
+
+class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the saved inputs and derived values independently of the recorder."""
+
+    async def asyncSetUp(self) -> None:
+        """Create a vehicle using a temporary Home Assistant storage directory."""
+        self.hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
+        self.entry = SimpleNamespace(data=_DATA)
+        self.meter = FuelMeter(self.hass, self.entry, "Car")
+
+    async def test_receipt_edits_and_reload(self) -> None:
+        """Recalculate automatic distances while retaining manually entered trips."""
+        meter = self.meter
+        first = await meter.async_add_reading(1000, _START, fields=_RECEIPT)
+        self.assertIsNone(first.distance)
+        self.assertIsNone(first.consumption)
+        self.assertIsNone(first.cost_per_100km)
+        self.assertIsNone(first.average_consumption)
+        self.assertEqual(first.total_distance, 0)
+        self.assertEqual(first.total_liters, 40)
+        self.assertEqual(first.total_amount, 68.40)
+        self.assertAlmostEqual(first.price_per_liter, 1.71)
+        self.assertAlmostEqual(first.average_price_per_liter, 1.71)
+        self.assertIsNone(first.average_cost_per_100km)
+        second = await meter.async_add_reading(
+            1500, _START + 2 * _HOUR, fields=_RECEIPT
+        )
+        self.assertEqual(second.distance, 500)
+        self.assertEqual(second.consumption, 8)
+        self.assertAlmostEqual(second.cost_per_100km, 13.68)
+        self.assertEqual(second.average_consumption, 8)
+        self.assertEqual(second.total_liters, 80)
+        self.assertEqual(second.average_cost_per_100km, 13.68)
+        manual = {**_RECEIPT, "trip_distance": 250}
+        await meter.async_add_reading(1300, _START + _HOUR, fields=manual)
+        self.assertEqual(meter.latest_reading.distance, 200)
+        self.assertEqual(meter.latest_reading.consumption, 20)
+        self.assertAlmostEqual(meter.latest_reading.cost_per_100km, 34.2)
+        self.assertEqual(meter.latest_reading.total_distance, 450)
+        self.assertEqual(meter.latest_reading.total_amount, 205.20)
+        self.assertAlmostEqual(meter.latest_reading.average_consumption, 8000 / 450)
+        await meter.async_update_reading(_START, 1100, _START, fields=_RECEIPT)
+        self.assertEqual(meter.readings[1].distance, 250)
+        self.assertEqual(meter.readings[1].consumption, 16)
+        restored = FuelMeter(self.hass, self.entry, "Car")
+        await restored.async_load()
+        self.assertEqual(restored.readings, meter.readings)
+        latest, middle, _ = _meter_payload(restored)["readings"]
+        self.assertIsNone(latest["trip_distance"])
+        self.assertEqual(middle["trip_distance"], 250)
+        self.assertEqual(latest["total_liters"], 120)
+        self.assertEqual(latest["total_distance"], 450)
+        self.assertAlmostEqual(latest["cost_per_100km"], 34.2)
+        self.assertAlmostEqual(latest["average_consumption"], 8000 / 450)
+        self.assertAlmostEqual(latest["average_price_per_liter"], 1.71)
+        self.assertAlmostEqual(latest["average_cost_per_100km"], 13680 / 450)
+        await restored.async_delete_reading(_START + _HOUR)
+        self.assertEqual(restored.latest_reading.distance, 400)
+        self.assertAlmostEqual(restored.latest_reading.cost_per_100km, 17.1)
+        self.assertEqual(restored.latest_reading.average_consumption, 10)
+        await restored.async_delete_reading(_START)
+        self.assertIsNone(restored.latest_reading.consumption)
+        self.assertIsNone(restored.latest_reading.average_consumption)
+        self.assertIsNone(restored.latest_reading.average_cost_per_100km)
+
+    async def test_initial_odometer_edit(self) -> None:
+        """Correct a CSV starting point through the panel command without creating a purchase."""
+        await self.meter.async_import_readings(
+            [
+                {
+                    "timestamp": _START.isoformat(),
+                    "value": 1000,
+                    "initial": True,
+                    "fuel_type": "Super",
+                },
+                {
+                    "timestamp": (_START + 2 * _HOUR).isoformat(),
+                    "value": 1500,
+                    **_RECEIPT,
+                },
+            ]
+        )
+        self.hass.config_entries = Mock()
+        self.hass.config_entries.async_get_entry.return_value = SimpleNamespace(
+            domain=DOMAIN, state=ConfigEntryState.LOADED, runtime_data=self.meter
+        )
+        connection = Mock()
+        connection.user.is_admin = True
+        message = {
+            "id": 1,
+            "type": f"{DOMAIN}/readings/update",
+            "config_entry_id": "car",
+            "original_timestamp": _START.isoformat(),
+            "timestamp": (_START + _HOUR).isoformat(),
+            "value": 1100,
+        }
+        websocket_update_reading(self.hass, connection, message)
+        await self.hass.async_block_till_done(wait_background_tasks=True)
+        connection.send_result.assert_called_once()
+        payload = connection.send_result.call_args.args[1]
+        self.assertTrue(payload["readings"][-1]["initial"])
+        restored = FuelMeter(self.hass, self.entry, "Car")
+        await restored.async_load()
+        start, receipt = restored.readings
+        self.assertEqual(start.timestamp, _START + _HOUR)
+        self.assertEqual(start.value, 1100)
+        self.assertEqual(start.fuel_type, "Super")
+        self.assertIsNone(start.liters)
+        self.assertIsNone(start.amount)
+        self.assertEqual(receipt.distance, 400)
+        self.assertEqual(receipt.total_liters, 40)
+        self.assertEqual(receipt.total_amount, 68.40)
+        with self.assertRaises(ReadingError):
+            await restored.async_update_reading(
+                receipt.timestamp, 1500, receipt.timestamp
+            )
+        self.assertEqual(restored.readings, (start, receipt))
+
+    async def test_refueling_action(self) -> None:
+        """Submit and correct a receipt through the registered Home Assistant action."""
+        self.hass.http = Mock()
+        self.hass.config_entries = Mock()
+        self.hass.config_entries.async_get_entry.return_value = SimpleNamespace(
+            domain=DOMAIN, state=ConfigEntryState.LOADED, runtime_data=self.meter
+        )
+        with (
+            patch.object(integration, "async_register_readings_panel"),
+            patch.object(integration, "async_register_websocket_commands"),
+        ):
+            await integration.async_setup(self.hass, {})
+        data = {
+            "config_entry_id": "car",
+            "timestamp": _START.isoformat(),
+            "odometer": 1000,
+            "trip_distance": 500,
+            **_RECEIPT,
+        }
+        await self.hass.services.async_call(
+            DOMAIN, "add_refueling", data, blocking=True
+        )
+        self.assertEqual(self.meter.latest_reading.consumption, 8)
+        await self.hass.services.async_call(
+            DOMAIN, "add_refueling", {**data, "amount": 70}, blocking=True
+        )
+        self.assertEqual(len(self.meter.readings), 1)
+        self.assertEqual(self.meter.latest_reading.price_per_liter, 1.75)
+        self.assertAlmostEqual(self.meter.latest_reading.cost_per_100km, 14)
+
+    async def test_interpolation(self) -> None:
+        """Interpolate independently across rising and falling values and hold fuel types."""
+        await self.meter.async_add_reading(
+            1000, _START, fields={**_RECEIPT, "trip_distance": 400}
+        )
+        end = _START + 2 * _HOUR
+        await self.meter.async_add_reading(
+            1500, end, fields={"liters": 30, "amount": 45, "fuel_type": "Super E10"}
+        )
+        for field, expected in {
+            "value": 1250,
+            "distance": 450,
+            "liters": 35,
+            "amount": 56.70,
+            "consumption": 8,
+            "price_per_liter": 1.605,
+            "cost_per_100km": 13.05,
+            "total_liters": 55,
+            "total_amount": 90.90,
+            "total_distance": 650,
+            "average_consumption": (10 + 7000 / 900) / 2,
+            "average_price_per_liter": (1.71 + 1.62) / 2,
+            "average_cost_per_100km": (17.1 + 12.6) / 2,
+        }.items():
+            self.assertAlmostEqual(self.meter.value_at(field, _START + _HOUR), expected)
+        self.assertEqual(self.meter.value_at("fuel_type", _START + _HOUR), "Super E5")
+        self.assertEqual(self.meter.value_at("fuel_type", end), "Super E10")
+        self.assertIsNone(self.meter.value_at("value", _START - _HOUR))
+        self.assertEqual(self.meter.value_at("liters", end + _HOUR), 30)
+
+    async def test_invalid_inputs_are_atomic(self) -> None:
+        """Reject invalid receipts and collisions without modifying saved data."""
+        first = await self.meter.async_add_reading(1000, _START, fields=_RECEIPT)
+        end = _START + _HOUR
+        for value in (
+            {"liters": 0},
+            {"liters": float("inf")},
+            {"amount": 19.999},
+            {"amount": -1},
+            {"trip_distance": -1},
+            {"fuel_type": " "},
+            {},
+        ):
+            with self.subTest(value=value), self.assertRaises(ReadingError):
+                fields = {**_RECEIPT, **value} if value else {}
+                await self.meter.async_add_reading(1100, end, fields=fields)
+        with self.assertRaises(ReadingError):
+            await self.meter.async_add_reading(900, end, fields=_RECEIPT)
+        self.assertEqual(self.meter.readings, (first,))
+        second = await self.meter.async_add_reading(1000, end, fields=_RECEIPT)
+        self.assertIsNone(second.consumption)
+        with self.assertRaises(ReadingError):
+            await self.meter.async_update_reading(_START, 1000, end, fields=_RECEIPT)
+        self.assertEqual(self.meter.readings, (first, second))
+
+    async def test_zero_distance_clears_previous_consumption(self) -> None:
+        """A refueling at the same odometer reading has no calculable consumption."""
+        await self.meter.async_add_reading(
+            1000, _START, fields={**_RECEIPT, "trip_distance": 500}
+        )
+        await self.meter.async_add_reading(
+            1000, _START + _HOUR, fields={**_RECEIPT, "amount": 60}
+        )
+        self.assertEqual(self.meter.value_at("distance", _START + _HOUR), 0)
+        self.assertIsNone(self.meter.value_at("consumption", _START + _HOUR))
+        self.assertIsNone(self.meter.value_at("cost_per_100km", _START + _HOUR))
+        self.assertEqual(self.meter.latest_reading.total_liters, 80)
+        self.assertEqual(self.meter.latest_reading.total_distance, 500)
+        self.assertEqual(self.meter.latest_reading.average_consumption, 8)
+        self.assertEqual(self.meter.latest_reading.average_price_per_liter, 1.605)
+        self.assertEqual(self.meter.latest_reading.average_cost_per_100km, 13.68)
+
+    async def test_history_gaps(self) -> None:
+        """Keep zero-distance stops as boundaries for both distance-dependent measurements."""
+        await self.meter.async_add_reading(
+            1000, _START, fields={**_RECEIPT, "trip_distance": 500}
+        )
+        await self.meter.async_add_reading(1000, _START + 2 * _HOUR, fields=_RECEIPT)
+        await self.meter.async_add_reading(
+            1500, _START + 4 * _HOUR, fields={**_RECEIPT, "liters": 30, "amount": 45}
+        )
+        for field, first, last in (("consumption", 8, 6), ("cost_per_100km", 13.68, 9)):
+            points = self.meter.series(field)
+            for hour in (0, 1):
+                row = _hourly_value(points, _START + hour * _HOUR)
+                self.assertAlmostEqual(row["mean"], first)
+            for hour in (2, 3):
+                self.assertIsNone(_hourly_value(points, _START + hour * _HOUR))
+                self.assertIsNone(self.meter.value_at(field, _START + hour * _HOUR))
+            self.assertEqual(_hourly_value(points, _START + 4 * _HOUR)["mean"], last)
+
+    def test_multiple_stops_in_a_partial_hour(self) -> None:
+        """Average each linear segment by its duration and include the interior peak."""
+        points = (
+            Reading(_START + timedelta(minutes=10), 10),
+            Reading(_START + timedelta(minutes=20), 30),
+            Reading(_START + timedelta(minutes=50), 20),
+        )
+        row = _hourly_value(points, _START)
+        self.assertEqual(row["min"], 10)
+        self.assertEqual(row["max"], 30)
+        self.assertEqual(row["mean"], 23.75)
+        self.assertIsNone(_hourly_value(points, _START + _HOUR))
+
+
+class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
+    """Verify the vehicle sensors and their histories against the SQLite recorder."""
+
+    async def test_vehicle_upgrade_and_dated_sensor_history(self) -> None:
+        """Upgrade an existing vehicle and verify its backfilled and edited history."""
+        hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
+        hass.config.skip_pip = True
+        loader.async_setup(hass)
+        self.addAsyncCleanup(hass.async_stop, force=True)
+        await async_from_config_dict(
+            {
+                "recorder": {"auto_purge": False, "commit_interval": 0},
+                "sensor": {},
+                "http": {"server_port": 0, "server_host": "127.0.0.1"},
+            },
+            hass,
+        )
+        await hass.async_start()
+        recorder = get_instance(hass)
+        await asyncio.wait_for(recorder.async_recorder_ready.wait(), timeout=10)
+        entry = ConfigEntry(
+            data=_DATA,
+            discovery_keys=MappingProxyType({}),
+            domain=DOMAIN,
+            minor_version=1,
+            options={},
+            source="user",
+            subentries_data=None,
+            title="Car",
+            unique_id="car",
+            version=6,
+        )
+        with patch.object(hass.config_entries, "async_setup"):
+            await hass.config_entries.async_add(entry)
+        meter = entry.runtime_data = FuelMeter(hass, entry, entry.title)
+        await meter.async_add_reading(
+            1000, _START, fields={**_RECEIPT, "trip_distance": 400}
+        )
+        end = _START + 2 * _HOUR
+        await meter.async_add_reading(
+            1500, end, fields={"liters": 30, "amount": 45, "fuel_type": "Super E10"}
+        )
+        platform = entity_platform.EntityPlatform(
+            hass=hass,
+            logger=logging.getLogger(__name__),
+            domain="sensor",
+            platform_name=DOMAIN,
+            platform=sensor_platform,
+            scan_interval=timedelta(seconds=30),
+            entity_namespace=None,
+        )
+        self.addAsyncCleanup(platform.async_reset)
+        original_fields = {
+            "value",
+            "distance",
+            "liters",
+            "amount",
+            "fuel_type",
+            "consumption",
+            "price_per_liter",
+            "total_liters",
+            "total_amount",
+            "total_distance",
+            "average_consumption",
+            "average_price_per_liter",
+            "average_cost_per_100km",
+        }
+        original_sensors = [
+            item for item in sensor_platform.FUEL_SENSORS if item.key in original_fields
+        ]
+        with (
+            patch.object(entity_platform.PlatformData, "async_load_translations"),
+            patch.object(sensor_platform, "FUEL_SENSORS", original_sensors),
+        ):
+            self.assertTrue(await platform.async_setup_entry(entry))
+        original_ids = meter.entity_ids.copy()
+        self.assertEqual(original_ids.keys(), original_fields)
+        await recorder.async_block_till_done()
+        await platform.async_reset()
+
+        # Load the same entry from its original receipts, without adding a new reading.
+        hass.data[DOMAIN] = {}
+        with (
+            patch.object(hass.config_entries, "async_forward_entry_setups"),
+            patch.object(entity_platform.PlatformData, "async_load_translations"),
+        ):
+            self.assertTrue(await integration.async_setup_entry(hass, entry))
+            self.assertTrue(await platform.async_setup_entry(entry))
+        meter = entry.runtime_data
+        ids = meter.entity_ids
+        self.assertEqual({key: ids[key] for key in original_fields}, original_ids)
+        self.assertEqual(len(ids), 14)
+        registry = entity_registry.async_get(hass)
+        self.assertEqual(
+            len({registry.async_get(eid).device_id for eid in ids.values()}), 1
+        )
+        self.assertEqual(hass.states.get(ids["fuel_type"]).state, "Super E10")
+        self.assertEqual(float(hass.states.get(ids["consumption"]).state), 6)
+        links = _meter_payload(meter)["history_urls"]
+        self.assertEqual(len(links), 14)
+        fuel_end = parse_qs(urlsplit(links["fuel_type"]).query)["end_date"][0]
+        numeric_end = parse_qs(urlsplit(links["value"]).query)["end_date"][0]
+        self.assertEqual(datetime.fromisoformat(fuel_end), end + _HOUR)
+        self.assertEqual(datetime.fromisoformat(numeric_end), end)
+        for field, value in {
+            "cost_per_100km": 9,
+            "total_liters": 70,
+            "total_amount": 113.40,
+            "total_distance": 900,
+            "average_consumption": 7000 / 900,
+            "average_price_per_liter": 1.62,
+            "average_cost_per_100km": 12.6,
+        }.items():
+            self.assertAlmostEqual(float(hass.states.get(ids[field]).state), value)
+
+        async def history():
+            """Read the actual recorder graphs after pending tasks have completed."""
+            await recorder.async_block_till_done()
+            stats = await recorder.async_add_executor_job(
+                statistics_during_period,
+                hass,
+                _START,
+                end + _HOUR,
+                set(ids.values()),
+                "hour",
+                None,
+                {"min", "max", "mean", "state", "sum"},
+            )
+            changes = await recorder.async_add_executor_job(
+                get_significant_states,
+                hass,
+                _START - _HOUR,
+                datetime.fromisoformat(fuel_end),
+                [ids["fuel_type"]],
+            )
+            return stats, changes.get(ids["fuel_type"], [])
+
+        stats, changes = await history()
+        self.assertEqual([row["state"] for row in stats[ids["value"]]], [1250, 1500])
+        self.assertEqual([row["sum"] for row in stats[ids["value"]]], [250, 500])
+        for field, expected in {
+            "total_liters": [55, 70],
+            "total_amount": [90.90, 113.40],
+            "total_distance": [650, 900],
+        }.items():
+            rows = stats[ids[field]]
+            self.assertEqual([row["state"] for row in rows], expected)
+            self.assertEqual([row["sum"] for row in rows], expected)
+        self.assertAlmostEqual(
+            stats[ids["average_consumption"]][0]["mean"], (3 * 10 + 7000 / 900) / 4
+        )
+        self.assertAlmostEqual(stats[ids["average_price_per_liter"]][0]["mean"], 1.6875)
+        self.assertAlmostEqual(stats[ids["average_cost_per_100km"]][0]["mean"], 15.975)
+        self.assertEqual(stats[ids["liters"]][0]["mean"], 37.5)
+        self.assertEqual(stats[ids["distance"]][0]["mean"], 425)
+        self.assertAlmostEqual(stats[ids["price_per_liter"]][0]["mean"], 1.6575)
+        self.assertAlmostEqual(stats[ids["cost_per_100km"]][0]["mean"], 15.075)
+        self.assertEqual([row.state for row in changes], ["Super E5", "Super E10"])
+        self.assertEqual(changes[1].last_updated, end)
+
+        await meter.async_add_reading(1000, _START + _HOUR, fields=_RECEIPT)
+        stats, _ = await history()
+        for field, expected in (("consumption", 10), ("cost_per_100km", 17.1)):
+            rows = stats[ids[field]]
+            self.assertEqual(
+                [row["start"] for row in rows], [_START.timestamp(), end.timestamp()]
+            )
+            self.assertAlmostEqual(rows[0]["mean"], expected)
+
+        await meter.async_add_reading(
+            1200, _START + _HOUR, fields={**_RECEIPT, "fuel_type": "Diesel"}
+        )
+        stats, changes = await history()
+        self.assertEqual(
+            [row.state for row in changes], ["Super E5", "Diesel", "Super E10"]
+        )
+        self.assertEqual(stats[ids["distance"]][1]["mean"], 250)
+        self.assertAlmostEqual(stats[ids["cost_per_100km"]][1]["mean"], 24.6)
+        self.assertEqual(stats[ids["total_liters"]][1]["state"], 110)
+        self.assertAlmostEqual(
+            stats[ids["average_price_per_liter"]][1]["mean"], (1.71 + 181.80 / 110) / 2
+        )
+        self.assertAlmostEqual(stats[ids["average_cost_per_100km"]][1]["mean"], 21.5)
+        self.assertAlmostEqual(
+            stats[ids["average_consumption"]][1]["mean"], (8000 / 600 + 11000 / 900) / 2
+        )
+        await meter.async_delete_reading(end)
+        stats, changes = await history()
+        self.assertEqual([row.state for row in changes], ["Super E5", "Diesel"])
+        self.assertEqual(len(stats[ids["value"]]), 1)
+        self.assertEqual(stats[ids["liters"]][0]["mean"], 40)
+        self.assertEqual(stats[ids["consumption"]][0]["mean"], 15)
+        self.assertAlmostEqual(stats[ids["cost_per_100km"]][0]["mean"], 25.65)
+        self.assertEqual(stats[ids["total_distance"]][0]["state"], 600)
+        self.assertAlmostEqual(stats[ids["average_price_per_liter"]][0]["mean"], 1.71)
+        self.assertAlmostEqual(stats[ids["average_cost_per_100km"]][0]["mean"], 19.95)
+        self.assertAlmostEqual(
+            stats[ids["average_consumption"]][0]["mean"], (10 + 8000 / 600) / 2
+        )
+        connection = Mock()
+        connection.user.permissions.check_entity.return_value = True
+        message = {"id": 1, "value": 1500, "timestamp": end.isoformat(), **_RECEIPT}
+        entry._async_set_state(hass, ConfigEntryState.LOADED, None)
+        await websocket_card_add_reading.__wrapped__(
+            hass, connection, {**message, "entity_id": ids["liters"]}
+        )
+        connection.send_error.assert_called_once()
+        self.assertEqual(len(meter.readings), 2)
+        await websocket_card_add_reading.__wrapped__(
+            hass, connection, {**message, "entity_id": ids["value"]}
+        )
+        connection.send_result.assert_called_once()
+        self.assertEqual(meter.latest_reading.distance, 300)
+        await meter.async_delete_reading(end)
+        await meter.async_delete_reading(_START + _HOUR)
+        await meter.async_delete_reading(_START)
+        stats, changes = await history()
+        self.assertFalse(stats)
+        self.assertFalse(changes)

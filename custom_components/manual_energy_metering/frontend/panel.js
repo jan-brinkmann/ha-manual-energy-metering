@@ -1,3 +1,5 @@
+import { fuelTranslations, parseFuelFields, renderFuelFields } from "./fuel.js";
+
 const DOMAIN = "manual_energy_metering";
 const STATIC_URL = `/${DOMAIN}_static`;
 const MAX_CSV_BYTES = 20 * 1024 * 1024;
@@ -317,6 +319,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     this._editingTimestamp = undefined;
     this._formTimestamp = undefined;
     this._formValue = "";
+    this._fuelDraft = undefined;
     this._readingsExportUnit = "";
     this._importFlowId = new URLSearchParams(window.location.search).get(
       "import_flow"
@@ -447,6 +450,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     this._editingTimestamp = undefined;
     this._formTimestamp = undefined;
     this._formValue = "";
+    this._fuelDraft = undefined;
     this._readingsExportUnit = "";
     return true;
   }
@@ -473,7 +477,10 @@ class ManualEnergyMeteringPanel extends HTMLElement {
 
   /** @returns {object} Translation dictionary for the active language. */
   get _t() {
-    return TRANSLATIONS[this._language];
+    const base = TRANSLATIONS[this._language];
+    return this._data?.meter_type === "fuel"
+      ? fuelTranslations(base, this._language)
+      : base;
   }
 
   /** Load the selected meter page and preserve page state on failure. */
@@ -599,10 +606,10 @@ class ManualEnergyMeteringPanel extends HTMLElement {
                           </label>`
                         : ""
                     }
-                    <button id="export-csv" class="secondary export-button" type="button">
+                    ${exportUnits.length ? `<button id="export-csv" class="secondary export-button" type="button">
                       ${this._icon("download")}
                       <span>${this._escape(t.exportCsv)}</span>
-                    </button>
+                    </button>` : ""}
                     <span class="count">${this._formatNumber(
                       this._data.reading_count
                     )}</span>
@@ -1847,23 +1854,24 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render the add or edit form for a meter reading.
+   * Render the reading form with receipt fields only for fuel purchases.
    *
    * @param {string} unit Display suffix including surrounding punctuation.
    * @returns {string} Reading-form HTML.
    */
   _renderEntryForm(unit) {
     const t = this._t;
+    const initial = this._fuelDraft?.initial;
     return `
       <section class="entry-card" aria-labelledby="entry-title">
         <div class="section-heading">
           <div>
             <h2 id="entry-title">${this._escape(
-              this._editingTimestamp ? t.editReading : t.newReading
+              initial ? t.editInitial : this._editingTimestamp ? t.editReading : t.newReading
             )}</h2>
           </div>
         </div>
-        <form id="reading-form" class="reading-form">
+        <form id="reading-form" class="reading-form${this._data.meter_type === "fuel" && !initial ? " fuel-form" : ""}">
           <label>
             <span>${this._escape(t.dateTime)}</span>
             <input
@@ -1889,6 +1897,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
             />
             <small id="value-hint">${this._escape(t.inputHint)}</small>
           </label>
+          ${this._data.meter_type === "fuel" && !initial
+            ? renderFuelFields(this, this._data.fuel_types, this._fuelDraft)
+            : ""}
           <div class="form-actions">
             <button class="primary" type="submit">
               ${this._icon(this._editingTimestamp ? "check" : "add")}
@@ -1997,25 +2008,31 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render the current reading page in the primary and selected secondary units.
+   * Render refuelings or the primary readings and their selected conversions.
    *
    * @param {object[]} readings Reading payloads.
    * @returns {string} Responsive table HTML.
    */
   _renderTable(readings) {
     const t = this._t;
+    const fuel = this._data.meter_type === "fuel";
     const secondaryUnits = Object.keys(this._data.secondary_statistics || {});
-    const primaryLabel = `${t.value} (${this._data.unit})`;
+    const primaryLabel = fuel ? t.value : `${t.value} (${this._data.unit})`;
+    const fields = fuel
+      ? [
+          "distance", "liters", "amount", "fuel_type",
+          "consumption", "price_per_liter", "cost_per_100km",
+        ]
+      : secondaryUnits;
+    const labels = fields.map((key) => fuel ? t[key] : t.convertedValue.replace("{unit}", key));
     return `
-      <div class="readings-table${secondaryUnits.length ? " with-converted-values" : ""}"
+      <div class="readings-table${fuel ? " fuel-table" : secondaryUnits.length ? " with-converted-values" : ""}"
         style="--secondary-column-count: ${secondaryUnits.length}" role="table">
         <div class="table-header" role="row">
           <div role="columnheader">${this._escape(t.dateTime)}</div>
           <div role="columnheader" class="reading-unit">${this._escape(primaryLabel)}</div>
-          ${secondaryUnits.map((unit) =>
-            `<div role="columnheader" class="reading-unit">${this._escape(
-              t.convertedValue.replace("{unit}", unit)
-            )}</div>`
+          ${labels.map((label) =>
+            `<div role="columnheader" class="reading-unit">${this._escape(label)}</div>`
           ).join("")}
           <div role="columnheader" class="actions-heading">${this._escape(
             t.actions
@@ -2030,11 +2047,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
                 )}">${this._escape(this._formatDate(reading.timestamp))}</div>
                 <div class="reading-value" role="cell" data-label="${this._escapeAttribute(
                   primaryLabel
-                )}">${this._escape(this._formatReading(reading.value))}</div>
-                ${secondaryUnits.map((unit) =>
+                )}">${this._escape(fuel ? this._formatFuelValue(reading, "value") : this._formatReading(reading.value))}</div>
+                ${fields.map((key, column) =>
                   `<div class="reading-value" role="cell"
-                    data-label="${this._escapeAttribute(t.convertedValue.replace("{unit}", unit))}"
-                  >${this._escape(this._formatConvertedReading(reading.converted_values?.[unit], unit))}</div>`
+                    data-label="${this._escapeAttribute(labels[column])}"
+                  >${this._escape(fuel
+                    ? this._formatFuelValue(reading, key)
+                    : this._formatConvertedReading(reading.converted_values?.[key], key))}</div>`
                 ).join("")}
                 <div class="row-actions" role="cell">
                   <button
@@ -2066,6 +2085,26 @@ class ManualEnergyMeteringPanel extends HTMLElement {
           .join("")}
       </div>
     `;
+  }
+
+  /**
+   * Format one receipt field in the unit shown in its column heading.
+   * @param {object} reading Refueling with calculated values.
+   * @param {string} key Measurement to display.
+   * @returns {string} Localized display value or a dash for an unavailable measurement.
+   */
+  _formatFuelValue(reading, key) {
+    const value = reading[key];
+    if (value == null) {
+      return "—";
+    }
+    if (key === "fuel_type") {
+      return value;
+    }
+    if (key === "value" || key === "distance") {
+      return new Intl.NumberFormat(this._locale, { maximumFractionDigits: 3 }).format(value);
+    }
+    return this._formatNumber(value, key === "price_per_liter" ? 3 : 2);
   }
 
   /**
@@ -2163,6 +2202,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     }
     this._editingTimestamp = undefined;
     this._formValue = "";
+    this._fuelDraft = undefined;
     this._page = page;
     this._setBusy(true);
     await this._load();
@@ -2211,7 +2251,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Validate and submit a new or edited meter reading.
+   * Submit a reading or receipt, leaving the server to preserve an initial odometer.
    *
    * @param {SubmitEvent} event Reading form submission.
    */
@@ -2236,6 +2276,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       return;
     }
 
+    const fields = this._data.meter_type === "fuel" && !this._fuelDraft?.initial
+      ? parseFuelFields(this)
+      : {};
+    if (!fields) {
+      this._showMessage(this._t.invalid_refueling, "error");
+      return;
+    }
     this._setBusy(true);
     try {
       if (this._editingTimestamp) {
@@ -2243,12 +2290,14 @@ class ManualEnergyMeteringPanel extends HTMLElement {
           original_timestamp: this._editingTimestamp,
           timestamp,
           value,
+          ...fields,
           page: this._page,
         });
         this._page = this._data.page;
         this._editingTimestamp = undefined;
         this._formTimestamp = this._currentTimestamp();
         this._formValue = "";
+        this._fuelDraft = undefined;
         this._busy = false;
         this._render();
         this._showMessage(this._t.updated, "success");
@@ -2256,10 +2305,12 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         this._data = await this._call(`${DOMAIN}/readings/add`, {
           timestamp,
           value,
+          ...fields,
         });
         this._page = this._data.page;
         this._formTimestamp = this._currentTimestamp();
         this._formValue = "";
+        this._fuelDraft = undefined;
         this._busy = false;
         this._render();
         this._showMessage(this._t.added, "success");
@@ -2283,6 +2334,15 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       false
     );
     this._formValue = this._formatInputNumber(reading.value);
+    if (this._data.meter_type === "fuel") {
+      this._fuelDraft = {
+        initial: reading.initial === true,
+        trip_distance: reading.trip_distance == null ? "" : this._formatInputNumber(reading.trip_distance),
+        liters: reading.liters == null ? "" : this._formatInputNumber(reading.liters),
+        amount: reading.amount == null ? "" : this._formatInputNumber(reading.amount),
+        fuel_type: reading.fuel_type ?? "",
+      };
+    }
     this._render();
     this.shadowRoot.querySelector("#value")?.focus();
     this.shadowRoot.querySelector(".entry-card")?.scrollIntoView({
@@ -2296,6 +2356,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     this._editingTimestamp = undefined;
     this._formTimestamp = this._currentTimestamp();
     this._formValue = "";
+    this._fuelDraft = undefined;
     this._render();
   }
 
@@ -2324,6 +2385,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         this._editingTimestamp = undefined;
         this._formTimestamp = this._currentTimestamp();
         this._formValue = "";
+        this._fuelDraft = undefined;
       }
       this._busy = false;
       this._render();
@@ -2536,6 +2598,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
    * @returns {string} Icon HTML or an empty string.
    */
   _renderMeterTypeIcon() {
+    if (this._data?.meter_type === "fuel") {
+      return '<ha-icon class="meter-type-icon" icon="mdi:gas-station" aria-hidden="true"></ha-icon>';
+    }
     const filename = METER_ICONS[this._data?.meter_type];
     if (!filename) {
       return "";
@@ -2549,6 +2614,12 @@ class ManualEnergyMeteringPanel extends HTMLElement {
    * @returns {string} Reference HTML or an empty string.
    */
   _renderStatisticReferences() {
+    if (this._data?.meter_type === "fuel" && this._hass?.panels?.history) {
+      const links = Object.entries(this._data.history_urls)
+        .filter(([, url]) => url)
+        .map(([field, url]) => `<a href="${this._escapeAttribute(url)}">${this._escape(this._t[field])}</a>`);
+      return links.length ? `<div class="statistic-reference">${links.join("")}</div>` : "";
+    }
     if (!this._data?.statistic_id) {
       return "";
     }
@@ -2782,6 +2853,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         gap: 16px;
         align-items: start;
       }
+      .fuel-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .fuel-form label { min-width: 0; }
+      .fuel-form .form-actions { grid-column: 1 / -1; margin-top: 0; }
       label { display: grid; gap: 7px; }
       label span {
         color: var(--secondary-text-color);
@@ -3037,6 +3111,33 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         overflow-x: auto;
         overflow-wrap: anywhere;
       }
+      .fuel-table {
+        /* Reserve the same space for the heading and both action buttons. */
+        --reading-columns: minmax(0, 1.4fr) repeat(8, minmax(0, 1fr)) 90px;
+        overflow-wrap: anywhere;
+      }
+      .fuel-table .reading-row, .fuel-table .table-header { column-gap: 10px; }
+      .fuel-table .reading-value { font-size: 0.95rem; }
+      .fuel-table .action-button span { display: none; }
+      .fuel-table .table-header { font-size: 0.74rem; letter-spacing: normal; }
+      .fuel-table .actions-heading { text-align: center; }
+      @media (max-width: 1050px) {
+        .fuel-table .table-header { display: none; }
+        .fuel-table .reading-row {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 14px;
+        }
+        .fuel-table .row-actions { grid-column: 1 / -1; }
+        .fuel-table .action-button span { display: inline; }
+        .fuel-table .reading-date::before, .fuel-table .reading-value::before {
+          content: attr(data-label);
+          display: block;
+          margin-bottom: 4px;
+          color: var(--secondary-text-color);
+          font-size: 0.75rem;
+          font-weight: 700;
+        }
+      }
       .with-converted-values > [role="row"] {
         min-width: calc(610px + var(--secondary-column-count) * 143px);
       }
@@ -3128,6 +3229,8 @@ class ManualEnergyMeteringPanel extends HTMLElement {
           grid-template-columns: repeat(2, minmax(0, 1fr));
           min-width: 0;
         }
+        .fuel-table .reading-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .fuel-table .reading-date { grid-column: 1 / -1; }
         .with-converted-values .reading-date,
         .with-converted-values .row-actions {
           grid-column: 1 / -1;

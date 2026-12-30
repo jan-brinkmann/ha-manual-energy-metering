@@ -25,8 +25,9 @@ from .const import (
     CONF_METER_TYPE,
     CONF_UNIT,
     DOMAIN,
+    FUEL_TYPES,
     METER_TYPE_GAS,
-    METER_TYPES,
+    UTILITY_METER_TYPES,
 )
 from .csv_transfer import (
     CONF_GAS_CALORIFIC_VALUE,
@@ -40,6 +41,7 @@ from .csv_transfer import (
     export_meter_csv,
     export_statistics_csv,
 )
+from .fuel import FUEL_FIELDS, FuelMeter
 from .interpolation import ONE_HOUR, hourly_consumption, paginate_readings
 from .meter import ManualEnergyMetering, ReadingError
 from .statistics_export import (
@@ -58,6 +60,9 @@ WS_SET_SECONDARY_UNIT = f"{DOMAIN}/statistics/set_secondary_unit"
 WS_LIST_EXPORT_STATISTICS = f"{DOMAIN}/statistics/list"
 WS_EXPORT_STATISTIC = f"{DOMAIN}/statistics/export"
 PAGE_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
+_REFUELING_FIELDS = {
+    vol.Optional(key): vol.Any(int, float, str) for key in FUEL_FIELDS
+}
 _HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.1"
 
 
@@ -81,7 +86,7 @@ def _meter_for_message(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
-) -> ManualEnergyMetering | None:
+) -> ManualEnergyMetering | FuelMeter | None:
     """Resolve a loaded meter and report a WebSocket error if unavailable."""
     entry = hass.config_entries.async_get_entry(msg[CONF_CONFIG_ENTRY_ID])
     if entry is None or entry.domain != DOMAIN:
@@ -98,20 +103,22 @@ def _meter_for_message(
 
 
 def _statistics_history_url(
-    statistic_id: str, start: datetime | None, last: datetime | None
+    statistic_id: str, start: datetime | None, last: datetime | None, *,
+    state_history: bool = False,
 ) -> str | None:
-    """Link to History for a supported statistic and include its final hourly point."""
+    """Include the last hourly point or the final change in a state history."""
     if (
         start is None
         or last is None
-        or start >= last
+        or start > last
+        or (start == last and not state_history)
         or (":" in statistic_id and not _HISTORY_SUPPORTS_EXTERNAL_STATISTICS)
     ):
         return None
 
     end = last.replace(minute=0, second=0, microsecond=0)
-    if end < last:
-        # History places each hourly statistic at the end of its hour.
+    if end < last or state_history:
+        # State queries exclude the end boundary, even for an exact-hour change.
         end += ONE_HOUR
     params = urlencode(
         {
@@ -142,13 +149,40 @@ def _export_statistics_history_url(item: dict[str, Any]) -> str | None:
 
 
 def _meter_payload(
-    meter: ManualEnergyMetering, requested_page: int | None = None
+    meter: ManualEnergyMetering | FuelMeter, requested_page: int | None = None
 ) -> dict[str, Any]:
-    """Serialize a reading page, secondary registers, and available history links."""
+    """Serialize a page of refuelings or meter readings with their history links."""
     all_readings = meter.readings
     first_timestamp = all_readings[0].timestamp if all_readings else None
     last_timestamp = all_readings[-1].timestamp if all_readings else None
     readings, page, page_count = paginate_readings(all_readings, requested_page)
+    if isinstance(meter, FuelMeter):
+        if first_timestamp is not None and last_timestamp is not None:
+            first_timestamp = first_timestamp.replace(minute=0, second=0, microsecond=0)
+        # A single point on an hour boundary occupies one numeric statistics hour.
+        statistics_end = last_timestamp
+        if first_timestamp is not None and first_timestamp == last_timestamp:
+            statistics_end = first_timestamp + ONE_HOUR
+        return {
+            "name": meter.name,
+            CONF_METER_TYPE: meter.meter_type,
+            "unit": meter.unit,
+            "fuel_types": FUEL_TYPES,
+            "reading_count": len(all_readings),
+            "page": page,
+            "page_count": page_count,
+            "is_latest_page": page == 1,
+            "readings": [item.as_dict() for item in readings],
+            "history_urls": {
+                field: _statistics_history_url(
+                    entity_id,
+                    first_timestamp,
+                    last_timestamp if field == "fuel_type" else statistics_end,
+                    state_history=field == "fuel_type",
+                )
+                for field, entity_id in meter.entity_ids.items()
+            },
+        }
     converted_unit = meter.converted_statistics_unit
     secondary_units = meter.secondary_units
     energy_statistic_id = meter.energy_statistic_id(meter.unit)
@@ -209,7 +243,7 @@ def _meter_payload(
     }
 
 
-def _card_payload(meter: ManualEnergyMetering) -> dict[str, Any]:
+def _card_payload(meter: ManualEnergyMetering | FuelMeter) -> dict[str, Any]:
     """Serialize the latest reading for a dashboard card."""
     latest = meter.latest_reading
     return {
@@ -226,7 +260,7 @@ def _meter_for_entity(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
-) -> ManualEnergyMetering | None:
+) -> ManualEnergyMetering | FuelMeter | None:
     """Resolve a card's primary sensor after checking entity-level permissions."""
     entity_id = msg["entity_id"]
     if not connection.user.permissions.check_entity(entity_id, POLICY_CONTROL):
@@ -256,13 +290,18 @@ def _meter_for_entity(
             msg["id"], "entry_not_loaded", "The selected meter is not loaded."
         )
         return None
-    meter: ManualEnergyMetering = entry.runtime_data
+    meter: ManualEnergyMetering | FuelMeter = entry.runtime_data
     if entity_entry.unique_id != meter.meter_id:
         connection.send_error(
             msg["id"], "entity_not_found", "Select the primary meter entity."
         )
         return None
     return meter
+
+
+def _refueling_fields(msg: dict[str, Any]) -> dict[str, Any]:
+    """Extract optional receipt inputs without passing command metadata to the model."""
+    return {key: msg[key] for key in FUEL_FIELDS if key in msg}
 
 
 def _send_reading_error(
@@ -314,6 +353,9 @@ async def websocket_set_converted_statistics(
     """Enable or remove a gas meter's converted Energy Dashboard statistic."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
+    if isinstance(meter, FuelMeter):
+        connection.send_error(msg["id"], "not_gas_meter", "Select a gas meter.")
+        return
     try:
         await meter.async_set_converted_statistics(msg["enabled"])
     except ReadingError as err:
@@ -341,6 +383,9 @@ async def websocket_set_secondary_unit(
     """Select or deselect a secondary unit and return the current reading page."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
+    if isinstance(meter, FuelMeter):
+        connection.send_error(msg["id"], "invalid_secondary_unit", "Select a utility meter.")
+        return
     try:
         await meter.async_set_secondary_unit(msg[CONF_UNIT], msg["enabled"])
     except ReadingError as err:
@@ -365,6 +410,9 @@ def websocket_export_readings(
 ) -> None:
     """Export original readings or imported history in the selected CSV unit."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
+        return
+    if isinstance(meter, FuelMeter):
+        connection.send_error(msg["id"], "csv_invalid_meter", "Select a utility meter.")
         return
     try:
         target_unit = str(msg.get(CONF_UNIT, meter.unit)).strip()
@@ -455,7 +503,7 @@ async def websocket_list_export_statistics(
     {
         vol.Required("type"): WS_EXPORT_STATISTIC,
         vol.Required(ATTR_STATISTIC_ID): str,
-        vol.Required(CONF_METER_TYPE): vol.In(METER_TYPES),
+        vol.Required(CONF_METER_TYPE): vol.In(UTILITY_METER_TYPES),
         vol.Optional(CONF_UNIT): str,
         vol.Optional(CONF_GAS_CALORIFIC_VALUE): vol.Any(str, int, float),
         vol.Optional(CONF_GAS_CORRECTION_FACTOR): vol.Any(str, int, float),
@@ -491,6 +539,7 @@ async def websocket_export_statistic(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): WS_ADD_READING,
+        **_REFUELING_FIELDS,
         vol.Required(CONF_CONFIG_ENTRY_ID): str,
         vol.Required(ATTR_VALUE): vol.Any(int, float, str),
         vol.Required(ATTR_TIMESTAMP): str,
@@ -507,7 +556,9 @@ async def websocket_add_reading(
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
     try:
-        await meter.async_add_reading(msg[ATTR_VALUE], msg[ATTR_TIMESTAMP])
+        await meter.async_add_reading(
+            msg[ATTR_VALUE], msg[ATTR_TIMESTAMP], fields=_refueling_fields(msg)
+        )
     except ReadingError as err:
         _send_reading_error(connection, msg, err)
         return
@@ -520,6 +571,7 @@ async def websocket_add_reading(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): WS_UPDATE_READING,
+        **_REFUELING_FIELDS,
         vol.Required(CONF_CONFIG_ENTRY_ID): str,
         vol.Required("original_timestamp"): str,
         vol.Required(ATTR_VALUE): vol.Any(int, float, str),
@@ -533,12 +585,13 @@ async def websocket_update_reading(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Atomically update the timestamp and value of one reading."""
+    """Atomically update a meter reading or all fields of a refueling."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
     try:
         await meter.async_update_reading(
-            msg["original_timestamp"], msg[ATTR_VALUE], msg[ATTR_TIMESTAMP]
+            msg["original_timestamp"], msg[ATTR_VALUE], msg[ATTR_TIMESTAMP],
+            fields=_refueling_fields(msg),
         )
     except ReadingError as err:
         _send_reading_error(connection, msg, err)
@@ -579,6 +632,7 @@ async def websocket_delete_reading(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): WS_CARD_ADD_READING,
+        **_REFUELING_FIELDS,
         vol.Required("entity_id"): cv.entity_id,
         vol.Required(ATTR_VALUE): vol.Any(int, float, str),
         vol.Required(ATTR_TIMESTAMP): str,
@@ -594,7 +648,9 @@ async def websocket_card_add_reading(
     if (meter := _meter_for_entity(hass, connection, msg)) is None:
         return
     try:
-        await meter.async_add_reading(msg[ATTR_VALUE], msg[ATTR_TIMESTAMP])
+        await meter.async_add_reading(
+            msg[ATTR_VALUE], msg[ATTR_TIMESTAMP], fields=_refueling_fields(msg)
+        )
     except ReadingError as err:
         _send_reading_error(connection, msg, err)
         return

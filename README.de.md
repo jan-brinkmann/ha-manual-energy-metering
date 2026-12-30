@@ -53,6 +53,7 @@ In einer englischsprachigen Home-Assistant-Oberfläche wird die Integration als
 | Strom | `cal`, `Gcal`, `GJ`, `GWh`, `J`, `kcal`, `kJ`, `kWh`, `Mcal`, `MJ`, `mWh`, `MWh`, `thm`, `TWh`, `Wh` | Hauptstromzähler für Bezug und/oder Einspeisung, PV-Erzeugung |
 | Gas | `CCF`, `ft³`, `L`, `MCF`, `m³` sowie alle Stromeinheiten aus der Tabelle | Gasheizung, Fernwärmestation |
 | Wasser | `CCF`, `ft³`, `gal`, `L`, `MCF`, `m³` | Hauptwasserzähler, Gartenwasserzähler |
+| Fahrzeug | `km`, `L`, `€`, `L/100 km`, `€/L` | Tankvorgänge eines Autos mit Verbrennungsmotor |
 
 `gal` bezeichnet US-Gallonen und `thm` US-Therms.
 
@@ -183,6 +184,100 @@ Zusätzlich stehen unter **Entwicklerwerkzeuge > Aktionen** die Aktionen
 `manual_energy_metering.add_reading` und
 `manual_energy_metering.delete_reading` für Automatisierungen zur Verfügung.
 Zum Löschen ist der exakte gespeicherte Zeitstempel erforderlich.
+
+### Tankvorgänge erfassen
+
+Wähle beim Anlegen **Fahrzeug (Tankvorgänge)** und gib dem Auto einen Namen.
+Im nächsten Schritt kannst du deine bisherigen Tankvorgänge als CSV-Datei
+hochladen. Lass das Feld leer, wenn du mit einem leeren Fahrzeug starten möchtest.
+
+Über das Zahnradsymbol des Fahrzeugs kannst du Tankvorgänge eintragen,
+bearbeiten und löschen. Für die Eingabe auf dem Dashboard wählst du in der
+Karte **Manuelle Energiemessung** den Kilometerstand des Fahrzeugs aus.
+
+Trage Datum, Uhrzeit, Kilometerstand, getankte Liter, Rechnungsbetrag in Euro
+und Cent sowie die Kraftstoffart ein. Du kannst beispielsweise Super E5,
+Super E10, Super Plus oder Diesel auswählen oder eine eigene Sorte eingeben.
+
+Die Angabe des Tageskilometerzählers ist optional. Bei leerem Feld berechnet
+die Integration die Strecke aus der Differenz zum vorherigen Kilometerstand.
+Wenn du einen Tankvorgang nachträglich einfügst, änderst oder löschst,
+berechnet sie die automatischen Strecken neu. Manuell eingetragene Strecken
+haben Vorrang. Beim ersten Tankvorgang ohne Streckenangabe bleiben Strecke
+und Verbrauch offen. Bei fehlender Strecke oder 0 km bleiben auch die
+Kosten pro 100 km offen.
+
+Bei 500 km Strecke, 40 L und 68,40 € ergeben sich **8 L/100 km**
+(`40 ÷ 500 × 100`), **1,71 €/L** (`68,40 ÷ 40`) und **13,68 €/100 km**
+(`68,40 ÷ 500 × 100`). Die Tabelle zeigt diese Werte für jeden Tankvorgang.
+
+Jedes Fahrzeug erhält 14 Sensoren. Sie zeigen Kilometerstand, Strecke,
+getankte Menge, Rechnungsbetrag, Kraftstoffart, Verbrauch, Literpreis und
+Kosten pro 100 km für den einzelnen Tankvorgang
+sowie die **getankte Gesamtmenge**, die **Kraftstoffkosten gesamt**, die
+**gefahrenen Kilometer gesamt**, den **Durchschnittsverbrauch**, den
+**durchschnittlichen Preis pro Liter** und die **durchschnittlichen Kosten
+pro 100 km**.
+
+Nach dem Update und dem Neustart von Home Assistant legt die Integration
+die zusätzlichen Sensoren auch für bereits eingerichtete Fahrzeuge automatisch
+an. Sie berechnet deren gesamten Verlauf aus den gespeicherten Tankvorgängen.
+
+Die Gesamtstrecke summiert die eingegebenen und berechneten Tageskilometer
+seit dem ersten Tankvorgang. Alle Belege zählen zur Gesamtmenge und zu den
+Gesamtkosten. Für den Durchschnittsverbrauch berücksichtigt die Integration
+nur Tankvorgänge mit positiver Strecke. Sie teilt deren gesamte Literzahl
+durch die Summe ihrer Strecken und multipliziert das Ergebnis mit 100.
+Bei 10 L auf 100 km und 20 L auf 400 km ergibt das **6 L/100 km**
+(`30 ÷ 500 × 100`).
+
+Für den durchschnittlichen Literpreis teilt die Integration die Gesamtkosten
+durch die gesamte getankte Menge. Für die Durchschnittskosten pro 100 km berücksichtigt
+sie nur Belege mit positiver Strecke. Sie teilt deren Kosten durch die Summe
+ihrer Tageskilometer und multipliziert das Ergebnis mit 100.
+
+Die Integration berechnet die Summen und die Durchschnittswerte für jeden
+Tankzeitpunkt neu und interpoliert die Zahlenwerte dazwischen linear.
+Der Verlauf zeigt den Kilometerstand und die Summen am Stundenende sowie
+die zeitgewichteten Stundenmittel der übrigen Zahlenwerte. Die Kraftstoffart
+wechselt zum Tankzeitpunkt. Für diesen Textsensor gilt die Aufbewahrungsdauer
+des Home-Assistant-Recorders. Die Verwaltungstabelle zeigt alle Tankvorgänge
+mit ihren genauen Zeitpunkten und den berechneten Werten.
+
+Für Automatisierungen nutze `manual_energy_metering.add_refueling` mit
+`config_entry_id`, `timestamp`, `odometer`, `liters`, `amount`, `fuel_type`
+und optional `trip_distance`. Ein erneuter Eintrag zum gleichen Zeitpunkt
+ersetzt den bisherigen Tankvorgang. Mit `manual_energy_metering.delete_reading`
+kannst du ihn anhand des gespeicherten Zeitpunkts löschen.
+
+### Tankvorgänge aus einer CSV-Datei importieren
+
+Wähle beim Anlegen des Fahrzeugs im Schritt **Tankvorgänge importieren**
+eine UTF-8-Datei mit Semikolon als Trennzeichen. Der Import akzeptiert
+Dezimalkomma und Dezimalpunkt. Die Kosten müssen in EUR angegeben sein.
+Die Datei kann auch zusätzliche Spalten enthalten.
+
+```csv
+Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff
+23.02.2010;1500;500;40,00;68,40;EUR;1;7
+03.02.2010;1000;;;;EUR;3;7
+```
+
+Die Integration liest `Datum` im Format `TT.MM.JJJJ`, `Km-Stand`, `Teil-Km`,
+`Spritmenge`, `Kosten`, `Währung`, `Tankart` und die Kraftstoffnummer.
+Alternativ kannst du die Spalten `Tachostand`, `Distanz` und `Gesamtkosten`
+verwenden. Bei fehlenden Tageskilometern berechnet die Integration die Strecke
+aus den Kilometerständen. Verbrauch und Literpreis berechnet sie aus den Belegen.
+
+Voll- und Teilbetankungen (`1` und `2`) werden einzeln übernommen. Eine
+Erstbetankung (`3`) ohne Menge und Kosten dient als Anfangskilometerstand.
+Ungültige Einträge (`0`) überspringt der Import. Die Kraftstoffnummern
+`7` und `20` stehen beispielsweise für Super und E10.
+
+Die Datei enthält nur Datumsangaben. Der erste Eintrag eines Tages erhält
+12:00 Uhr in der Home-Assistant-Zeitzone. Weitere Einträge desselben Tages
+folgen nach Kilometerstand im Minutenabstand. Bei einem Fehler kannst du
+die Datei korrigieren und erneut hochladen.
 
 ### Gasvolumen und Energie umrechnen
 

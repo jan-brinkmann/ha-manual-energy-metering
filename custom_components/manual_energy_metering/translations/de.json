@@ -4,6 +4,48 @@
     "sensor": {
       "cumulative_consumption": {
         "name": "Kumulierter Verbrauch"
+      },
+      "odometer": {
+        "name": "Kilometerstand"
+      },
+      "distance": {
+        "name": "Strecke seit dem letzten Tankvorgang"
+      },
+      "liters": {
+        "name": "Getankte Menge"
+      },
+      "amount": {
+        "name": "Rechnungsbetrag"
+      },
+      "fuel_type": {
+        "name": "Kraftstoffart"
+      },
+      "consumption": {
+        "name": "Kraftstoffverbrauch"
+      },
+      "price_per_liter": {
+        "name": "Preis pro Liter"
+      },
+      "cost_per_100km": {
+        "name": "Kosten pro 100 km"
+      },
+      "total_liters": {
+        "name": "Getankte Gesamtmenge"
+      },
+      "total_amount": {
+        "name": "Kraftstoffkosten gesamt"
+      },
+      "total_distance": {
+        "name": "Gefahrene Kilometer gesamt"
+      },
+      "average_consumption": {
+        "name": "Durchschnittsverbrauch"
+      },
+      "average_price_per_liter": {
+        "name": "Durchschnittlicher Preis pro Liter"
+      },
+      "average_cost_per_100km": {
+        "name": "Durchschnittliche Kosten pro 100 km"
       }
     }
   },
@@ -19,7 +61,7 @@
       },
       "manual": {
         "title": "Manuellen Zähler anlegen",
-        "description": "Erstellt eine eigene Entität für diesen Verbrauchszähler.",
+        "description": "Wähle einen Verbrauchszähler oder ein Fahrzeug, für das du Tankvorgänge erfassen möchtest.",
         "data": {
           "name": "Name",
           "meter_type": "Zählertyp"
@@ -78,12 +120,37 @@
           "gas_calorific_value": "Verwende den Brennwert aus der Gasrechnung für die Umrechnung zwischen Volumen und Energie.",
           "gas_correction_factor": "Verwende die Zustandszahl aus der Gasrechnung für den betreffenden Zeitraum."
         }
+      },
+      "vehicle": {
+        "title": "Fahrzeug umbenennen",
+        "data": {
+          "name": "Name"
+        }
+      },
+      "fuel_import": {
+        "title": "Tankvorgänge importieren",
+        "description": "Wähle eine CSV-Datei mit deinen bisherigen Tankvorgängen aus oder lass das Feld leer, um ein Fahrzeug ohne Tankvorgänge anzulegen. Die Datei enthält ein Datum pro Eintrag. Der Import setzt die Uhrzeit auf 12:00 Uhr und ordnet weitere Einträge desselben Tages im Minutenabstand nach Kilometerstand.",
+        "data": {
+          "fuel_csv": "CSV-Datei (optional)"
+        },
+        "data_description": {
+          "fuel_csv": "UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ und Kosten in EUR."
+        }
       }
     },
     "error": {
       "invalid_url": "Gib eine gültige HTTP- oder HTTPS-Provider-Adresse ein.",
       "required": "Dieses Feld ist erforderlich.",
-      "invalid_gas_conversion": "Gib für Brennwert und Zustandszahl positive, endliche Zahlen ein."
+      "invalid_gas_conversion": "Gib für Brennwert und Zustandszahl positive, endliche Zahlen ein.",
+      "fuel_csv_header": "Prüfe die Kopfzeile. Die CSV benötigt Datum, Km-Stand, Spritmenge, Kosten, Währung, Tankart und Kraftstoff.",
+      "fuel_csv_invalid": "Prüfe Datum, Werte und Spaltenzahl in Zeile {line}.",
+      "fuel_csv_currency": "Gib die Kosten in Zeile {line} in EUR an.",
+      "fuel_csv_fuel_type": "Prüfe die Kraftstoffnummer in Zeile {line}.",
+      "fuel_csv_size": "Wähle eine CSV-Datei mit bis zu 20 MiB und 1 bis 100.000 Einträgen.",
+      "fuel_csv_encoding": "Speichere die CSV-Datei in UTF-8.",
+      "fuel_csv_empty": "Die CSV enthält keine gültigen Einträge.",
+      "fuel_csv_readings": "Prüfe die Reihenfolge der Kilometerstände, die Strecken, die getankten Mengen und die Beträge in Euro und Cent.",
+      "fuel_csv_upload": "Lade die CSV-Datei erneut hoch."
     },
     "abort": {
       "reconfigure_successful": "Die Zählereinstellungen wurden aktualisiert.",
@@ -117,6 +184,9 @@
     },
     "timestamp_exists": {
       "message": "Zum ausgewählten Datum und Zeitpunkt existiert bereits ein anderer Zählerstand."
+    },
+    "invalid_refueling": {
+      "message": "Wähle ein Fahrzeug und gib die Kraftstoffart, eine positive Literzahl und den Betrag in Euro und Cent ein. Die Strecke muss mindestens 0 km betragen."
     }
   },
   "selector": {
@@ -124,7 +194,38 @@
       "options": {
         "electricity": "Strom",
         "gas": "Gas",
-        "water": "Wasser"
+        "water": "Wasser",
+        "fuel": "Fahrzeug (Tankvorgänge)"
+      }
+    }
+  },
+  "services": {
+    "add_refueling": {
+      "name": "Tankvorgang hinzufügen",
+      "description": "Erfasst oder korrigiert einen Tankvorgang zum angegebenen Zeitpunkt.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Fahrzeug"
+        },
+        "timestamp": {
+          "name": "Datum und Uhrzeit"
+        },
+        "odometer": {
+          "name": "Kilometerstand"
+        },
+        "trip_distance": {
+          "name": "Strecke seit dem letzten Tankvorgang",
+          "description": "Bei leerem Feld berechnet die Integration die Strecke aus den Kilometerständen."
+        },
+        "liters": {
+          "name": "Getankte Menge"
+        },
+        "amount": {
+          "name": "Rechnungsbetrag"
+        },
+        "fuel_type": {
+          "name": "Kraftstoffart"
+        }
       }
     }
   }

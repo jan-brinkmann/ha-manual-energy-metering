@@ -23,6 +23,8 @@ const fuelLabels = {
     value: "Odometer (km)",
     distance: "Distance (km)",
     liters: "Fuel volume (L)",
+    full_tank: "Full tank",
+    full: "Full",
     amount: "Receipt total (€)",
     fuel_type: "Fuel type",
     consumption: "Consumption (L/100 km)",
@@ -60,6 +62,8 @@ const fuelLabels = {
     value: "Kilometerstand (km)",
     distance: "Strecke (km)",
     liters: "Getankte Menge (L)",
+    full_tank: "Vollgetankt",
+    full: "Voll",
     amount: "Rechnungsbetrag (€)",
     fuel_type: "Kraftstoffart",
     consumption: "Verbrauch (L/100 km)",
@@ -92,7 +96,7 @@ export function fuelTranslations(base, language) {
  * Render the receipt inputs with localized text and optional fuel suggestions.
  * @param {object} host Card or panel supplying translations and HTML escaping.
  * @param {string[]} types Suggested fuel types.
- * @param {object} [draft] Raw input strings, including an optional trip override.
+ * @param {object} [draft] Raw input strings and the saved full-tank flag.
  * @returns {string} Form fields shared by both entry points.
  */
 export function renderFuelFields(host, types, draft = {}) {
@@ -112,13 +116,22 @@ export function renderFuelFields(host, types, draft = {}) {
         ${types.map((type) => `<option value="${host._escapeAttribute(type)}"></option>`).join("")}
       </datalist>
     </label>
-    ${["liters", "amount"].map((key) => `
+    <div class="fuel-volume">
       <label>
-        <span>${t[key]}</span>
-        <input id="${key}" inputmode="decimal" autocomplete="off" ${key === "liters" ? "required" : ""}
-          value="${host._escapeAttribute(draft[key] ?? "")}" />
+        <span>${t.liters}</span>
+        <input id="liters" inputmode="decimal" autocomplete="off" required
+          value="${host._escapeAttribute(draft.liters ?? "")}" />
       </label>
-    `).join("")}
+      <label class="full-tank-option">
+        <input id="full_tank" type="checkbox" ${draft.full_tank === false ? "" : "checked"} />
+        <span>${t.full_tank}</span>
+      </label>
+    </div>
+    <label>
+      <span>${t.amount}</span>
+      <input id="amount" inputmode="decimal" autocomplete="off"
+        value="${host._escapeAttribute(draft.amount ?? "")}" />
+    </label>
   `;
 }
 
@@ -128,7 +141,7 @@ export function renderFuelFields(host, types, draft = {}) {
  * @returns {object|null} Numeric inputs for the WebSocket request, or null on invalid input.
  */
 export function parseFuelFields(host) {
-  const fields = {};
+  const fields = { full_tank: host.shadowRoot.querySelector("#full_tank").checked };
   const fuelType = host.shadowRoot.querySelector("#fuel_type").value.trim();
   if (fuelType) {
     fields.fuel_type = fuelType;

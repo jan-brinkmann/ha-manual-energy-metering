@@ -61,7 +61,8 @@ WS_LIST_EXPORT_STATISTICS = f"{DOMAIN}/statistics/list"
 WS_EXPORT_STATISTIC = f"{DOMAIN}/statistics/export"
 PAGE_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
 _REFUELING_FIELDS = {
-    vol.Optional(key): vol.Any(None, int, float, str) for key in FUEL_FIELDS
+    vol.Optional(key): bool if key == "full_tank" else vol.Any(None, int, float, str)
+    for key in FUEL_FIELDS
 }
 _HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.1"
 

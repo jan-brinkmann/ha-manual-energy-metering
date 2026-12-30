@@ -66,6 +66,12 @@ add_refueling:
           step: any
           mode: box
           unit_of_measurement: L
+    full_tank:
+      name: Full tank
+      description: Clear this option for a partial refueling. Consumption is calculated at the next full tank.
+      default: true
+      selector:
+        boolean:
     amount:
       name: Receipt total
       selector:

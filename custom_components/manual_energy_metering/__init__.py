@@ -72,6 +72,7 @@ ADD_REFUELING_SCHEMA = vol.Schema(
         vol.Required("liters"): vol.Coerce(float),
         vol.Optional("amount"): vol.Coerce(float),
         vol.Optional("fuel_type"): cv.string,
+        vol.Optional("full_tank", default=True): cv.boolean,
     }
 )
 

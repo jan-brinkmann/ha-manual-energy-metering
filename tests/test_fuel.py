@@ -77,7 +77,11 @@ class FuelCsvTests(unittest.TestCase):
         self.assertIsNone(start.average_cost_per_100km)
         self.assertAlmostEqual(second.average_price_per_liter, 56.25 / 36.5)
         self.assertAlmostEqual(second.average_cost_per_100km, 5625 / 420)
-        self.assertEqual(first.consumption, 8)
+        self.assertNotIn("full_tank", start.as_dict())
+        self.assertFalse(first.full_tank)
+        self.assertTrue(second.full_tank)
+        self.assertAlmostEqual(first.consumption, 3650 / 420)
+        self.assertEqual(first.consumption, second.consumption)
         self.assertAlmostEqual(second.average_consumption, 3650 / 420)
 
     def test_invalid_export(self) -> None:
@@ -114,6 +118,7 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         )
         await meter.async_load()
         first = meter.latest_reading
+        self.assertTrue(first.full_tank)
         self.assertIsNone(first.distance)
         self.assertIsNone(first.consumption)
         self.assertIsNone(first.cost_per_100km)
@@ -261,8 +266,17 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             blocking=True,
         )
         self.assertEqual(self.meter.latest_reading.consumption, 5)
+        self.assertTrue(self.meter.latest_reading.full_tank)
         self.assertIsNone(self.meter.latest_reading.value)
         self.assertIsNone(self.meter.latest_reading.amount)
+        await self.hass.services.async_call(
+            DOMAIN,
+            "add_refueling",
+            {**data, "timestamp": (_START + 2 * _HOUR).isoformat(), "full_tank": False},
+            blocking=True,
+        )
+        self.assertFalse(self.meter.latest_reading.full_tank)
+        self.assertIsNone(self.meter.latest_reading.consumption)
 
     async def test_interpolation(self) -> None:
         """Interpolate independently across rising and falling values and hold fuel types."""
@@ -309,6 +323,7 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             {"amount": -1},
             {"trip_distance": -1},
             {"fuel_type": " "},
+            {"full_tank": "false"},
             {},
         ):
             with self.subTest(value=value), self.assertRaises(ReadingError):
@@ -370,6 +385,78 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         await restored.async_load()
         self.assertEqual(restored.readings, meter.readings)
         self.assertIsNone(_meter_payload(restored)["readings"][-1]["value"])
+
+    async def test_consumption_across_partial_refuelings(self) -> None:
+        """Close consecutive partial stops together and reopen them after an edit or deletion."""
+        meter = self.meter
+        await meter.async_add_reading(
+            1000, _START, fields={"liters": 40, "trip_distance": 500}
+        )
+        await meter.async_add_reading(
+            1200, _START + _HOUR, fields={"liters": 10, "full_tank": False}
+        )
+        await meter.async_add_reading(
+            1300, _START + 2 * _HOUR, fields={"liters": 5, "full_tank": False}
+        )
+        self.assertEqual([r.consumption for r in meter.readings], [8, None, None])
+        self.assertEqual(meter.latest_reading.average_consumption, 8)
+        self.assertEqual(meter.latest_reading.total_liters, 55)
+        self.assertEqual(meter.latest_reading.total_distance, 800)
+        self.assertIsNone(meter.value_at("consumption", _START + _HOUR))
+        end = _START + 3 * _HOUR
+        await meter.async_add_reading(1500, end, fields={"liters": 15})
+        self.assertEqual([r.consumption for r in meter.readings], [8, 6, 6, 6])
+        self.assertEqual(meter.latest_reading.average_consumption, 7)
+        self.assertEqual(meter.value_at("consumption", _START + _HOUR), 6)
+        restored = FuelMeter(self.hass, self.entry, "Car")
+        await restored.async_load()
+        self.assertEqual(restored.readings, meter.readings)
+        self.assertEqual(
+            [r["full_tank"] for r in _meter_payload(restored)["readings"]],
+            [True, False, False, True],
+        )
+        await restored.async_update_reading(
+            _START + _HOUR, 1200, _START + _HOUR, fields={"liters": 10, "full_tank": True}
+        )
+        self.assertEqual(
+            [r.consumption for r in restored.readings], [8, 5, 2000 / 300, 2000 / 300]
+        )
+        await restored.async_delete_reading(end)
+        self.assertEqual([r.consumption for r in restored.readings], [8, 5, None])
+
+    async def test_reimport_fills_missing_tank_status(self) -> None:
+        """Backfill a legacy flag once and preserve an explicit correction on later imports."""
+        meter = self.meter
+        await meter._store.async_save(
+            {
+                "readings": [
+                    {"timestamp": _START.isoformat(), "value": 1000, "liters": 10, "trip_distance": 200},
+                    {"timestamp": (_START + _HOUR).isoformat(), "value": 1300, "liters": 30, "full_tank": True},
+                ]
+            }
+        )
+        await meter.async_load()
+        self.assertEqual([r.consumption for r in meter.readings], [5, 10])
+        rows = parse_fuel_csv(
+            "Datum;Km-Stand;Teil-Km;Spritmenge;Tankart\n"
+            "01.01.2026;1000;200;10;2\n"
+            "01.01.2026;1300;;30;1\n"
+        )
+        items = [row.as_dict(derived=False) for row in rows]
+        self.assertEqual(
+            await meter.async_import_readings(items),
+            {"added": 0, "updated": 1, "unchanged": 1},
+        )
+        self.assertEqual([r.consumption for r in meter.readings], [8, 8])
+        self.assertEqual(
+            await meter.async_import_readings(items),
+            {"added": 0, "updated": 0, "unchanged": 2},
+        )
+        await meter.async_update_reading(
+            _START, 1000, _START, fields={"liters": 10, "trip_distance": 200, "full_tank": True}
+        )
+        await meter.async_import_readings(items)
+        self.assertEqual([r.consumption for r in meter.readings], [5, 10])
 
     async def test_reimport_completes_receipts(self) -> None:
         """Match local dates across different times and persist only missing fields."""
@@ -672,9 +759,20 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(
             stats[ids["average_consumption"]][0]["mean"], (10 + 8000 / 600) / 2
         )
+        await meter.async_update_reading(
+            _START + _HOUR,
+            1200,
+            _START + _HOUR,
+            fields={**_RECEIPT, "fuel_type": "Diesel", "full_tank": False},
+        )
+        stats, _ = await history()
+        self.assertEqual(hass.states.get(ids["consumption"]).state, "unknown")
+        self.assertEqual([row["mean"] for row in stats[ids["consumption"]]], [10])
         connection = Mock()
         connection.user.permissions.check_entity.return_value = True
-        message = {"id": 1, "value": 1500, "timestamp": end.isoformat(), **_RECEIPT}
+        message = {
+            "id": 1, "value": 1500, "timestamp": end.isoformat(), **_RECEIPT, "full_tank": True
+        }
         entry._async_set_state(hass, ConfigEntryState.LOADED, None)
         await websocket_card_add_reading.__wrapped__(
             hass, connection, {**message, "entity_id": ids["liters"]}
@@ -686,6 +784,9 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         )
         connection.send_result.assert_called_once()
         self.assertEqual(meter.latest_reading.distance, 300)
+        stats, _ = await history()
+        self.assertEqual(float(hass.states.get(ids["consumption"]).state), 16)
+        self.assertEqual([row["mean"] for row in stats[ids["consumption"]]], [13, 16])
         await meter.async_add_reading(
             None, end, fields={"trip_distance": 300, "liters": 20}
         )
@@ -694,9 +795,8 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         for field in ("value", "amount", "price_per_liter", "total_amount"):
             self.assertEqual(hass.states.get(ids[field]).state, "unknown")
             self.assertTrue(all(row["start"] < end.timestamp() for row in stats[ids[field]]))
-        self.assertAlmostEqual(
-            float(hass.states.get(ids["consumption"]).state), 20 / 300 * 100
-        )
+        self.assertEqual(float(hass.states.get(ids["consumption"]).state), 12)
+        self.assertEqual([row["mean"] for row in stats[ids["consumption"]]], [11, 12])
         await meter.async_delete_reading(end)
         await meter.async_delete_reading(_START + _HOUR)
         await meter.async_delete_reading(_START)

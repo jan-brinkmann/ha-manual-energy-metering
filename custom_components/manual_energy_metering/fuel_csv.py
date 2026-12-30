@@ -66,11 +66,11 @@ def _number(value: str) -> float | None:
 
 
 def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
-    """Decode a purchase or an initial odometer reading, skipping invalidated entries."""
-    kind = row.get("tankart") or "1"
+    """Decode full (1), partial (2) and initial (3) entries, skipping invalidated rows."""
+    kind = row.get("tankart")
     if kind == "0":
         return None
-    if kind not in {"1", "2", "3"}:
+    if kind and kind not in {"1", "2", "3"}:
         raise CsvTransferError("fuel_csv_invalid", str(line))
     try:
         point = datetime.strptime(row["datum"], "%d.%m.%Y").replace(
@@ -104,6 +104,7 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
         "liters": None if initial else liters,
         "amount": None if initial else amount,
         "fuel_type": fuel_type,
+        "full_tank": None if initial or not kind else kind != "2",
         "initial": initial,
     }
 

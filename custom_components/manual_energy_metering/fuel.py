@@ -20,7 +20,7 @@ from .interpolation import Reading, interpolate_ordered_value, validate_readings
 from .meter import BaseMeter, ReadingError
 
 _LOGGER = logging.getLogger(__name__)
-FUEL_FIELDS = ("trip_distance", "liters", "amount", "fuel_type")
+FUEL_FIELDS = ("trip_distance", "liters", "amount", "fuel_type", "full_tank")
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +40,9 @@ class FuelReading(Reading[float | None]):
     amount: float | None
     fuel_type: str | None
     trip_distance: float | None = None
+    recorded_full_tank: bool | None = None
     distance: float | None = None
+    consumption: float | None = None
     total_liters: float = 0.0
     total_amount: float | None = None
     total_distance: float = 0.0
@@ -49,11 +51,9 @@ class FuelReading(Reading[float | None]):
     average_cost_per_100km: float | None = None
 
     @property
-    def consumption(self) -> float | None:
-        """Return liters per 100 km when a positive distance is available."""
-        if self.liters is None or not self.distance:
-            return None
-        return self.liters / self.distance * 100
+    def full_tank(self) -> bool:
+        """Treat purchases without a recorded flag as full until the flag is supplied."""
+        return self.liters is not None and self.recorded_full_tank is not False
 
     @property
     def price_per_liter(self) -> float | None:
@@ -81,6 +81,8 @@ class FuelReading(Reading[float | None]):
         }
         if self.liters is None:
             data["initial"] = True
+        elif derived or self.recorded_full_tank is not None:
+            data["full_tank"] = self.full_tank
         if derived:
             data.update(
                 distance=self.distance,
@@ -174,11 +176,13 @@ class FuelMeter(BaseMeter[FuelReading]):
         fields = fields or {}
         fuel_type = fields.get("fuel_type")
         trip = fields.get("trip_distance")
+        full_tank = fields.get("full_tank")
         if (
             fields.get("initial") is True
             and odometer is not None
             and fields.get("liters") is None
             and fields.get("amount") is None
+            and full_tank is None
             and trip is None
             and (fuel_type is None or isinstance(fuel_type, str))
         ):
@@ -196,6 +200,7 @@ class FuelMeter(BaseMeter[FuelReading]):
         if (
             liters <= 0
             or (odometer is None and distance is None)
+            or (full_tank is not None and not isinstance(full_tank, bool))
             or (
                 amount is not None
                 and (
@@ -219,6 +224,7 @@ class FuelMeter(BaseMeter[FuelReading]):
             amount,
             fuel_type.strip() if fuel_type else None,
             trip_distance=distance,
+            recorded_full_tank=full_tank,
         )
 
     def _make_replacement(
@@ -248,12 +254,16 @@ class FuelMeter(BaseMeter[FuelReading]):
     def _derive_readings(
         readings: list[FuelReading], *, require_distance: set[datetime] | None = None
     ) -> list[FuelReading]:
-        """Rebuild measurements, requiring a resolvable trip for new or edited purchases."""
+        """Rebuild measurements and backfill consumption when a full tank closes a group."""
         resolved = []
         total_liters = Decimal(0)
         total_amount = Decimal(0)
         total_distance = Decimal(0)
         covered_liters = Decimal(0)
+        covered_distance = Decimal(0)
+        pending_start = 0
+        pending_liters = Decimal(0)
+        pending_distance: Decimal | None = Decimal(0)
         priced_liters = Decimal(0)
         priced_distance = Decimal(0)
         covered_amount = Decimal(0)
@@ -269,6 +279,7 @@ class FuelMeter(BaseMeter[FuelReading]):
                 distance = float(
                     Decimal(str(reading.value)) - Decimal(str(resolved[-1].value))
                 )
+            consumption = None
             if reading.liters is not None:
                 if (
                     distance is None
@@ -280,9 +291,13 @@ class FuelMeter(BaseMeter[FuelReading]):
                     )
                 liters = Decimal(str(reading.liters))
                 total_liters += liters
+                pending_liters += liters
+                if distance is None:
+                    pending_distance = None
+                elif pending_distance is not None:
+                    pending_distance += Decimal(str(distance))
                 if distance:
                     total_distance += Decimal(str(distance))
-                    covered_liters += liters
                 if reading.amount is not None:
                     amount = Decimal(str(reading.amount))
                     total_amount += amount
@@ -290,16 +305,30 @@ class FuelMeter(BaseMeter[FuelReading]):
                     if distance:
                         priced_distance += Decimal(str(distance))
                         covered_amount += amount
+            if reading.full_tank or reading.liters is None:
+                # An initial odometer reading breaks a pending group without closing it.
+                if reading.full_tank and pending_distance:
+                    consumption = float(pending_liters * 100 / pending_distance)
+                    covered_liters += pending_liters
+                    covered_distance += pending_distance
+                    for index in range(pending_start, len(resolved)):
+                        resolved[index] = replace(
+                            resolved[index], consumption=consumption
+                        )
+                pending_start = len(resolved) + 1
+                pending_liters = Decimal(0)
+                pending_distance = Decimal(0)
             has_cost = reading.amount is not None or reading.liters is None
             item = replace(
                 reading,
                 distance=distance,
+                consumption=consumption,
                 total_liters=float(total_liters),
                 total_amount=float(total_amount) if has_cost else None,
                 total_distance=float(total_distance),
                 average_consumption=(
-                    float(covered_liters * 100 / total_distance)
-                    if total_distance
+                    float(covered_liters * 100 / covered_distance)
+                    if covered_distance
                     else None
                 ),
                 average_price_per_liter=(
@@ -380,7 +409,13 @@ class FuelMeter(BaseMeter[FuelReading]):
                 matched.add(stored.timestamp)
                 missing = {
                     key: getattr(item, key)
-                    for key in ("value", "trip_distance", "amount", "fuel_type")
+                    for key in (
+                        "value",
+                        "trip_distance",
+                        "amount",
+                        "fuel_type",
+                        "recorded_full_tank",
+                    )
                     if getattr(stored, key) is None and getattr(item, key) is not None
                 }
                 if missing:

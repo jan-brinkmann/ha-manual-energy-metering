@@ -193,6 +193,14 @@ trip distance. Manually entered distances take precedence. Inserting, editing
 or deleting a refueling recalculates automatic distances. Consumption and cost
 per 100 km require a positive distance.
 
+**Full tank** is checked by default. Clear it for a partial refueling.
+Consumption stays blank until the next full tank. The integration then adds
+the liters and trip distances for the consecutive partial refuelings and
+the final full tank. It assigns the same consumption to all of those entries.
+For example, 10 L over 100 km followed by 20 L over 400 km gives **6 L/100 km**
+for both entries. The **Full** column shows the checkbox. Edit the entry to
+change its status.
+
 The odometer, fuel type and receipt total in euros and cents are optional.
 If the amount is missing, the price per liter, cost per 100 km, total cost
 and both cost averages are blank for that refueling.
@@ -214,10 +222,10 @@ from the saved refuelings.
 Total distance adds up the entered and calculated trip distances from the
 first refueling onward. All receipts contribute to total fuel volume.
 Total cost includes the known amounts.
-The average consumption uses only refuelings with a positive trip distance.
-The integration divides their combined liters by their combined distance and
-multiplies by 100. For 10 L over 100 km and 20 L over 400 km, the weighted
-average is **6 L/100 km** (`30 ÷ 500 × 100`).
+Average consumption uses completed refueling intervals with a known, positive
+total distance. The integration divides their combined liters by their combined
+distance and multiplies by 100. The previous average stays in effect until
+the next full tank.
 
 The average price per liter is the total cost divided by the fuel volume
 for receipts with a known amount. For the average cost per 100 km, the integration
@@ -235,7 +243,8 @@ calculated values.
 For automations, use `manual_energy_metering.add_refueling` with
 `config_entry_id`, `timestamp`, `liters` and `trip_distance`. If the previous entry
 has an odometer reading, you can supply `odometer` in place of `trip_distance`.
-`amount` and `fuel_type` are optional. Adding a refueling at the same timestamp
+`amount` and `fuel_type` are optional. Set `full_tank` to `false` for a partial
+refueling. It defaults to `true`. Adding a refueling at the same timestamp
 replaces the previous entry. Use `manual_energy_metering.delete_reading`
 with the stored timestamp to remove it.
 
@@ -261,7 +270,8 @@ You can also use `Tachostand`, `Distanz` and `Gesamtkosten` for the odometer,
 distance and cost. The integration calculates missing distances from the
 odometer and derives consumption and price per liter from the receipts.
 
-Full and partial refuelings (`1` and `2`) are imported individually. An initial
+The `Tankart` column marks full refuelings with `1` and partial ones with `2`.
+When the value is missing, the integration assumes a full tank. An initial
 refueling (`3`) without a volume or cost supplies the starting odometer reading.
 The import skips invalidated entries (`0`). For example, fuel codes `7` and
 `20` represent Super and E10.
@@ -269,7 +279,8 @@ The import skips invalidated entries (`0`). For example, fuel codes `7` and
 The import matches refuelings by local date, liters and odometer reading.
 If an odometer reading is missing, it compares trip distances. A match keeps
 the stored time and existing inputs, fills missing details such as the receipt
-total and recalculates sensor values. The result shows the number of entries
+total or tank status and recalculates sensor values. Reimporting a CSV can add
+the tank status to older entries that lack it. The result shows the number of entries
 added, updated and left unchanged.
 
 New entries receive timestamps in Home Assistant's time zone at one-minute

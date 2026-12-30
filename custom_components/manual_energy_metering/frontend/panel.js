@@ -2039,6 +2039,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
           ${labels.map((label) =>
             `<div role="columnheader" class="reading-unit">${this._escape(label)}</div>`
           ).join("")}
+          ${fuel ? `<div role="columnheader" class="reading-unit full-tank-cell">${this._escape(t.full)}</div>` : ""}
           <div role="columnheader" class="actions-heading">${this._escape(
             t.actions
           )}</div>
@@ -2060,6 +2061,14 @@ class ManualEnergyMeteringPanel extends HTMLElement {
                     ? this._formatFuelValue(reading, key)
                     : this._formatConvertedReading(reading.converted_values?.[key], key))}</div>`
                 ).join("")}
+                ${fuel ? `
+                  <div class="reading-value full-tank-cell" role="cell" data-label="${this._escapeAttribute(t.full)}">
+                    ${reading.initial ? "—" : `
+                      <input type="checkbox" disabled ${reading.full_tank === false ? "" : "checked"}
+                        aria-label="${this._escapeAttribute(t.full_tank)}" />
+                    `}
+                  </div>
+                ` : ""}
                 <div class="row-actions" role="cell">
                   <button
                     class="action-button edit"
@@ -2341,6 +2350,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     if (this._data.meter_type === "fuel") {
       this._fuelDraft = {
         initial: reading.initial === true,
+        full_tank: reading.full_tank,
         trip_distance: reading.trip_distance == null ? "" : this._formatInputNumber(reading.trip_distance),
         liters: reading.liters == null ? "" : this._formatInputNumber(reading.liters),
         amount: reading.amount == null ? "" : this._formatInputNumber(reading.amount),
@@ -2408,7 +2418,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   _setBusy(busy) {
     this._busy = busy;
     this.shadowRoot
-      ?.querySelectorAll("button, input")
+      ?.querySelectorAll("button, input:not(.full-tank-cell input)")
       .forEach((element) => (element.disabled = busy));
   }
 
@@ -2871,6 +2881,15 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       }
       .fuel-form { grid-template-columns: repeat(2, minmax(0, 1fr)) min(54%, 25rem); }
       .fuel-form label { min-width: 0; }
+      .fuel-volume { min-width: 0; }
+      .full-tank-option { display: flex; align-items: center; margin-top: 8px; }
+      .full-tank-option input, .full-tank-cell input {
+        width: 18px;
+        height: 18px;
+        margin: 0;
+        accent-color: var(--primary-color);
+      }
+      .full-tank-option input { cursor: pointer; }
       .fuel-form .form-actions { grid-column: 1 / -1; margin-top: 0; }
       label { display: grid; gap: 7px; }
       label span {
@@ -3129,7 +3148,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       }
       .fuel-table {
         /* Reserve the same space for the heading and both action buttons. */
-        --reading-columns: minmax(0, 1.4fr) repeat(8, minmax(0, 1fr)) 90px;
+        --reading-columns: minmax(0, 1.4fr) repeat(8, minmax(0, 1fr)) 42px 90px;
         overflow-wrap: anywhere;
       }
       .fuel-table .reading-row, .fuel-table .table-header { column-gap: 10px; }
@@ -3137,7 +3156,10 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       .fuel-table .action-button span { display: none; }
       .fuel-table .table-header { font-size: 0.74rem; letter-spacing: normal; }
       .fuel-table .actions-heading { text-align: center; }
+      .fuel-table .full-tank-cell { text-align: center; }
+      .fuel-table .full-tank-cell input { opacity: 1; }
       @media (max-width: 1050px) {
+        .fuel-table .full-tank-cell { text-align: start; }
         .fuel-table .table-header { display: none; }
         .fuel-table .reading-row {
           grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -227,6 +227,10 @@
         "liters": {
           "name": "Getankte Menge"
         },
+        "full_tank": {
+          "name": "Vollgetankt",
+          "description": "Entferne das Häkchen bei einer Teilbetankung. Der Verbrauch wird beim nächsten Volltanken berechnet."
+        },
         "amount": {
           "name": "Rechnungsbetrag"
         },

@@ -883,7 +883,8 @@ class ManualEnergyMeteringCard extends HTMLElement {
     form?.addEventListener("submit", (event) => this._submit(event));
     if (this._isFuel) {
       form.addEventListener("input", (event) => {
-        this._fuelDraft[event.target.id] = event.target.value;
+        const input = event.target;
+        this._fuelDraft[input.id] = input.type === "checkbox" ? input.checked : input.value;
       });
     }
     this.shadowRoot
@@ -2860,6 +2861,15 @@ class ManualEnergyMeteringCard extends HTMLElement {
       }
       label { display: grid; gap: 7px; min-width: 0; }
       .fuel-detail { grid-column: 1 / -1; }
+      .fuel-volume { min-width: 0; }
+      .full-tank-option { display: flex; align-items: center; margin-top: 8px; }
+      .full-tank-option input {
+        width: 18px;
+        height: 18px;
+        margin: 0;
+        accent-color: var(--primary-color);
+        cursor: pointer;
+      }
       #trip_distance::placeholder { font-size: 0.75rem; }
       label span {
         color: var(--secondary-text-color);

@@ -270,7 +270,9 @@ Fahrzeug öffne unter **Einstellungen → Geräte & Dienste** die Integration un
 wähle beim Fahrzeug **Neu konfigurieren**. Lade eine UTF-8-Datei mit Semikolon
 als Trennzeichen hoch. Der Import akzeptiert
 Dezimalkomma und Dezimalpunkt. Die Kosten müssen in EUR angegeben sein.
-Die Datei kann auch zusätzliche Spalten enthalten.
+Die Datei kann auch zusätzliche Spalten enthalten. Zwischen dem ersten und
+dem letzten Eintrag des Fahrzeugs dürfen höchstens 100 Jahre liegen.
+Der Import berücksichtigt dabei auch die bereits gespeicherten Einträge.
 
 ```csv
 Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff
@@ -291,8 +293,10 @@ Erstbetankung (`3`) ohne Menge und Kosten dient als Anfangskilometerstand.
 Ungültige Einträge (`0`) überspringt der Import. Die Kraftstoffnummern
 `7` und `20` stehen beispielsweise für Super und E10.
 
-Der Import gleicht Tankvorgänge anhand des lokalen Datums, der Literzahl und
-des Kilometerstands ab. Fehlt ein Kilometerstand, vergleicht er die Tageskilometer.
+Der Import gleicht jede Zeile mit einem bereits gespeicherten Tankvorgang ab.
+Er vergleicht das lokale Datum, die Literzahl und den Kilometerstand. Fehlt
+ein Kilometerstand, vergleicht er die Tageskilometer. Bei einer mehrdeutigen
+Zuordnung kannst du die Kilometerangaben korrigieren und die Datei erneut hochladen.
 Bei einem Treffer bleiben Uhrzeit und vorhandene Angaben erhalten. Der Import
 ergänzt fehlende Werte wie den Rechnungsbetrag oder die Tankart und berechnet
 die Sensorwerte neu. Ein erneuter Import kann die Tankart auch für ältere

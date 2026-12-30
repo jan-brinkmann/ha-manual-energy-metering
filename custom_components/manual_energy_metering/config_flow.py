@@ -61,6 +61,7 @@ from .csv_transfer import (
 )
 from .fuel import FuelMeter
 from .fuel_csv import read_uploaded_fuel_csv
+from .meter import ReadingError
 from .panel import async_register_import_ui
 from .vision import VisionError, chat_completions_url, normalize_vision_url
 
@@ -428,6 +429,12 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
             except CsvTransferError as err:
                 errors["fuel_csv"] = err.code
                 line = str(err)
+            except ReadingError as err:
+                errors["fuel_csv"] = (
+                    err.translation_key
+                    if err.translation_key in {"fuel_csv_ambiguous", "fuel_history_too_long"}
+                    else "fuel_csv_readings"
+                )
             except (ValueError, OverflowError):
                 errors["fuel_csv"] = "fuel_csv_readings"
             else:

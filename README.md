@@ -256,7 +256,8 @@ Choose **Import refuelings** when creating a vehicle. For an existing vehicle,
 open the integration under **Settings → Devices & services** and select
 **Reconfigure** for the vehicle. Select a semicolon-separated UTF-8 file.
 Use a decimal comma or point and enter the costs in EUR. The file may contain
-additional columns.
+additional columns. The first and last entries in the vehicle's history,
+including stored entries, must be no more than 100 years apart.
 
 ```csv
 Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff
@@ -278,8 +279,10 @@ refueling (`3`) without a volume or cost supplies the starting odometer reading.
 The import skips invalidated entries (`0`). For example, fuel codes `7` and
 `20` represent Super and E10.
 
-The import matches refuelings by local date, liters and odometer reading.
-If an odometer reading is missing, it compares trip distances. A match keeps
+The import matches each row against previously saved refuelings by local date,
+liters and odometer reading. If an odometer reading is missing, it compares
+trip distances. If a match is ambiguous, correct the mileage and retry the
+import. A match keeps
 the stored time and existing inputs, fills missing details such as the receipt
 total or tank status and recalculates sensor values. Reimporting a CSV can add
 the tank status to older entries that lack it. The result shows the number of entries

@@ -42,6 +42,7 @@ from .csv_transfer import (
     export_statistics_csv,
 )
 from .fuel import FUEL_FIELDS, FuelMeter
+from .fuel_history import has_isolated_endpoint
 from .interpolation import ONE_HOUR, hourly_consumption, paginate_readings
 from .meter import ManualEnergyMetering, ReadingError
 from .statistics_export import (
@@ -105,21 +106,21 @@ def _meter_for_message(
 
 def _statistics_history_url(
     statistic_id: str, start: datetime | None, last: datetime | None, *,
-    state_history: bool = False,
+    include_last_hour: bool = False,
 ) -> str | None:
     """Include the last hourly point or the final change in a state history."""
     if (
         start is None
         or last is None
         or start > last
-        or (start == last and not state_history)
+        or (start == last and not include_last_hour)
         or (":" in statistic_id and not _HISTORY_SUPPORTS_EXTERNAL_STATISTICS)
     ):
         return None
 
     end = last.replace(minute=0, second=0, microsecond=0)
-    if end < last or state_history:
-        # State queries exclude the end boundary, even for an exact-hour change.
+    if end < last or include_last_hour:
+        # State changes and isolated measurements can start exactly on the hour.
         end += ONE_HOUR
     params = urlencode(
         {
@@ -160,10 +161,6 @@ def _meter_payload(
     if isinstance(meter, FuelMeter):
         if first_timestamp is not None and last_timestamp is not None:
             first_timestamp = first_timestamp.replace(minute=0, second=0, microsecond=0)
-        # A single point on an hour boundary occupies one numeric statistics hour.
-        statistics_end = last_timestamp
-        if first_timestamp is not None and first_timestamp == last_timestamp:
-            statistics_end = first_timestamp + ONE_HOUR
         return {
             "name": meter.name,
             CONF_METER_TYPE: meter.meter_type,
@@ -178,8 +175,9 @@ def _meter_payload(
                 field: _statistics_history_url(
                     entity_id,
                     first_timestamp,
-                    last_timestamp if field == "fuel_type" else statistics_end,
-                    state_history=field == "fuel_type",
+                    last_timestamp,
+                    include_last_hour=field == "fuel_type"
+                    or has_isolated_endpoint(all_readings, field),
                 )
                 for field, entity_id in meter.entity_ids.items()
             },

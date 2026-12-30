@@ -18,7 +18,7 @@ from .csv_transfer import (
     decode_csv,
     parse_csv_value,
 )
-from .fuel import FuelMeter, FuelReading
+from .fuel import FuelMeter, FuelReading, history_too_long
 
 _FUEL_NAMES = {
     "1": "Diesel",
@@ -159,9 +159,12 @@ def parse_fuel_csv(content: str, *, existing: bool = False) -> list[FuelReading]
         item["timestamp"] = day + timedelta(minutes=minute)
         previous_day = day
     try:
-        return FuelMeter.parse_readings(rows, require_distance=not existing)
+        readings = FuelMeter.parse_readings(rows, require_distance=not existing)
     except (ValueError, OverflowError) as err:
         raise CsvTransferError("fuel_csv_readings", "") from err
+    if history_too_long(readings):
+        raise CsvTransferError("fuel_history_too_long", "")
+    return readings
 
 
 def read_uploaded_fuel_csv(

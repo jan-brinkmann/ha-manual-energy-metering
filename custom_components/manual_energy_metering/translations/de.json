@@ -149,6 +149,8 @@
       "invalid_gas_conversion": "Gib für Brennwert und Zustandszahl positive, endliche Zahlen ein.",
       "fuel_csv_header": "Die CSV benötigt die Spalten Datum, Spritmenge und mindestens eine der Spalten Teil-Km oder Km-Stand.",
       "fuel_csv_unavailable": "Lade das Fahrzeug in Home Assistant, bevor du Tankvorgänge importierst.",
+      "fuel_csv_ambiguous": "Die Zuordnung ist mehrdeutig. Ergänze die Tageskilometer oder prüfe die Kilometerstände der Tankvorgänge am selben Tag.",
+      "fuel_history_too_long": "Zwischen dem ersten und dem letzten Eintrag dürfen höchstens 100 Jahre liegen. Prüfe beide Datumsangaben.",
       "fuel_csv_invalid": "Prüfe Datum, Werte und Spaltenzahl in Zeile {line}.",
       "fuel_csv_currency": "Gib die Kosten in Zeile {line} in EUR an.",
       "fuel_csv_fuel_type": "Prüfe die Kraftstoffnummer in Zeile {line}.",
@@ -191,6 +193,9 @@
     },
     "timestamp_exists": {
       "message": "Zum ausgewählten Datum und Zeitpunkt existiert bereits ein anderer Zählerstand."
+    },
+    "fuel_history_too_long": {
+      "message": "Zwischen dem ersten und dem letzten Eintrag dürfen höchstens 100 Jahre liegen. Prüfe beide Datumsangaben."
     },
     "invalid_refueling": {
       "message": "Wähle ein Fahrzeug und gib eine positive Literzahl und die Tageskilometer ein. Liegt ein vorheriger Kilometerstand vor, reicht der aktuelle Kilometerstand. Gib Kosten in Euro und Cent an."

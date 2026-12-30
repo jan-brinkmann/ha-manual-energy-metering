@@ -38,6 +38,7 @@ const fuelLabels = {
     average_cost_per_100km: "Average cost (€/100 km)",
     invalid_refueling: "Enter a positive fuel volume and a trip distance. With a previous odometer reading, you can enter the current reading instead. Enter any cost in euros and cents.",
     non_monotonic: "The odometer must increase or stay the same between refuelings.",
+    fuel_history_too_long: "The first and last entries must be no more than 100 years apart. Check both dates.",
   },
   de: {
     dateTime: "Datum und Uhrzeit",
@@ -77,6 +78,7 @@ const fuelLabels = {
     average_cost_per_100km: "Durchschnittskosten (€/100 km)",
     invalid_refueling: "Gib eine positive Literzahl und die Tageskilometer ein. Liegt ein vorheriger Kilometerstand vor, reicht der aktuelle Kilometerstand. Gib Kosten in Euro und Cent an.",
     non_monotonic: "Der Kilometerstand darf zwischen Tankvorgängen nicht sinken.",
+    fuel_history_too_long: "Zwischen dem ersten und dem letzten Eintrag dürfen höchstens 100 Jahre liegen. Prüfe beide Datumsangaben.",
   },
 };
 
@@ -88,8 +90,12 @@ const fuelLabels = {
  */
 export function fuelTranslations(base, language) {
   const labels = fuelLabels[language];
-  const { invalid_refueling, non_monotonic } = labels;
-  return { ...base, ...labels, errors: { ...base.errors, invalid_refueling, non_monotonic } };
+  const { invalid_refueling, non_monotonic, fuel_history_too_long } = labels;
+  return {
+    ...base,
+    ...labels,
+    errors: { ...base.errors, invalid_refueling, non_monotonic, fuel_history_too_long },
+  };
 }
 
 /**

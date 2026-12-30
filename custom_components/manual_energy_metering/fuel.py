@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import math
-from bisect import bisect_right, insort
+from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -16,11 +17,16 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from .interpolation import Reading, interpolate_ordered_value, validate_readings
+from .interpolation import (
+    Reading,
+    interpolate_ordered_value,
+    validate_readings,
+)
 from .meter import BaseMeter, ReadingError
 
 _LOGGER = logging.getLogger(__name__)
 FUEL_FIELDS = ("trip_distance", "liters", "amount", "fuel_type", "full_tank")
+MAX_FUEL_HISTORY_YEARS = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,30 +99,59 @@ class FuelReading(Reading[float | None]):
         return data
 
 
+def history_too_long(points: Sequence[Reading[float | None] | FuelGap]) -> bool:
+    """Reject spans beyond the UTC anniversary of the first receipt."""
+    if not points:
+        return False
+    start = points[0].timestamp
+    end = points[-1].timestamp
+    years = end.year - start.year
+    if years != MAX_FUEL_HISTORY_YEARS:
+        return years > MAX_FUEL_HISTORY_YEARS
+    return (end.month, end.day, end.time()) > (start.month, start.day, start.time())
+
+
 def _match_receipt(
-    candidates: list[FuelReading], incoming: FuelReading
+    candidates: list[FuelReading], incoming: FuelReading, saved: list[FuelReading]
 ) -> FuelReading | None:
-    """Find a same-day purchase by volume and mileage, preferring an exact timestamp."""
+    """Match saved purchases by volume and mileage or reject an uncertain assignment."""
     matches = []
+    uncertain = False
     for stored in candidates:
         if stored.liters != incoming.liters:
             continue
         if stored.value is not None and incoming.value is not None:
             if stored.value != incoming.value:
                 continue
-        elif (
-            stored.distance is not None
-            and incoming.distance is not None
-            and stored.distance != incoming.distance
-        ):
-            continue
+        else:
+            distance = incoming.trip_distance
+            if distance is None and incoming.value is not None:
+                # The export may omit intervening purchases. Use the saved predecessor.
+                index = bisect_left(
+                    saved, stored.timestamp, key=attrgetter("timestamp")
+                )
+                if index and saved[index - 1].value is not None:
+                    distance = float(
+                        Decimal(str(incoming.value))
+                        - Decimal(str(saved[index - 1].value))
+                    )
+            if stored.distance is None or distance is None:
+                uncertain = True
+                continue
+            if stored.distance != distance:
+                # With no explicit trip, the CSV time cannot establish which stop came first.
+                if incoming.trip_distance is None:
+                    uncertain = True
+                continue
         matches.append(stored)
-    if len(matches) <= 1:
-        return matches[0] if matches else None
+    if not matches and not uncertain:
+        return None
+    if len(matches) == 1 and not uncertain:
+        return matches[0]
     for stored in matches:
         if stored.timestamp == incoming.timestamp:
             return stored
-    raise ReadingError("invalid_import", "Ambiguous refueling on the import date")
+    raise ReadingError("fuel_csv_ambiguous", "Ambiguous refueling on the import date")
 
 
 def _import_timestamp(
@@ -402,17 +437,19 @@ class FuelMeter(BaseMeter[FuelReading]):
         for item in self._readings:
             by_day[dt_util.as_local(item.timestamp).date()].append(item)
         merged = {item.timestamp: item for item in self._readings}
-        matched: set[datetime] = set()
+        reserved: set[datetime] = set()
         added: set[datetime] = set()
         updated = 0
         for item in incoming:
             day = dt_util.as_local(item.timestamp).date()
             day_readings = by_day[day]
             stored = _match_receipt(
-                [row for row in day_readings if row.timestamp not in matched], item
+                [row for row in day_readings if row.timestamp not in reserved],
+                item,
+                self._readings,
             )
             if stored is not None:
-                matched.add(stored.timestamp)
+                reserved.add(stored.timestamp)
                 missing = {
                     key: getattr(item, key)
                     for key in (
@@ -426,12 +463,14 @@ class FuelMeter(BaseMeter[FuelReading]):
                 }
                 if missing:
                     merged[stored.timestamp] = replace(stored, **missing)
+                    day_readings[day_readings.index(stored)] = merged[stored.timestamp]
                     updated += 1
                 continue
             point = _import_timestamp(item, day_readings)
             merged[point] = replace(item, timestamp=point)
             insort(day_readings, merged[point], key=attrgetter("timestamp"))
             added.add(point)
+            reserved.add(point)
         counts = {
             "added": len(added),
             "updated": updated,
@@ -465,7 +504,12 @@ class FuelMeter(BaseMeter[FuelReading]):
         )
 
     async def _async_store_readings(self, readings: list[FuelReading]) -> None:
-        """Commit a complete timeline before publishing any changes to sensors."""
+        """Reject excessive hourly histories before saving or publishing any changes."""
+        if history_too_long(readings):
+            raise ReadingError(
+                "fuel_history_too_long",
+                f"Vehicle history exceeds {MAX_FUEL_HISTORY_YEARS} years",
+            )
         await self._store.async_save(
             {"readings": [item.as_dict(derived=False) for item in readings]}
         )

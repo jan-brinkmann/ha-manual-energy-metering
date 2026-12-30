@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched, pairwise
@@ -12,6 +13,7 @@ from operator import attrgetter
 from homeassistant.components.recorder.core import Recorder
 from homeassistant.components.recorder.db_schema import (
     States,
+    StatesMeta,
     Statistics,
     StatisticsShortTerm,
 )
@@ -21,10 +23,11 @@ from homeassistant.components.recorder.util import session_scope
 from homeassistant.const import STATE_UNKNOWN
 from sqlalchemy import delete, insert, select, update
 
-from .fuel import FuelGap, FuelReading
+from .fuel import FuelGap, FuelReading, history_too_long
 from .interpolation import ONE_HOUR, Reading, interpolate_ordered_value
 
 type _Series = tuple[Reading | FuelGap, ...]
+_LOGGER = logging.getLogger(__name__)
 
 
 def first_known_value(points: _Series) -> float | None:
@@ -37,20 +40,35 @@ def _hour(point: datetime) -> datetime:
     return point.replace(minute=0, second=0, microsecond=0)
 
 
-def _changed_hours(previous: _Series, current: _Series) -> set[datetime]:
-    """Include changed segments and isolated endpoints, even when a gap is removed."""
+def has_isolated_endpoint(
+    points: Sequence[Reading[float | None] | FuelGap], field: str = "value"
+) -> bool:
+    """Identify a final measurement that needs its own hourly row after a gap."""
+    return bool(
+        points
+        and getattr(points[-1], field) is not None
+        and (len(points) == 1 or getattr(points[-2], field) is None)
+    )
+
+
+def _changed_hours(previous: _Series, current: _Series) -> Iterator[datetime]:
+    """Stream distinct UTC hours in order, keeping only receipt boundaries in memory."""
     changed = {_hour(point.timestamp) for point in set(previous) ^ set(current)}
     for points in (previous, current):
-        if points and (len(points) == 1 or points[-2].value is None):
+        if has_isolated_endpoint(points):
             changed.add(_hour(points[-1].timestamp))
+    ranges = [(start, start + ONE_HOUR) for start in changed]
     for left, right in set(pairwise(previous)) ^ set(pairwise(current)):
-        if left.value is None:
-            continue
-        start = _hour(left.timestamp)
-        while start < right.timestamp:
-            changed.add(start)
-            start += ONE_HOUR
-    return changed
+        if left.value is not None:
+            ranges.append((_hour(left.timestamp), right.timestamp))
+
+    next_hour = None
+    for start, end in sorted(ranges):
+        if next_hour is None or next_hour < start:
+            next_hour = start
+        while next_hour < end:
+            yield next_hour
+            next_hour += ONE_HOUR
 
 
 def _hourly_value(
@@ -68,9 +86,7 @@ def _hourly_value(
             continue
         if index == len(points):
             # A continuous segment already included its final point in the previous hour.
-            if left.timestamp >= start and (
-                index == 1 or points[index - 2].value is None
-            ):
+            if left.timestamp >= start and has_isolated_endpoint(points):
                 values.append(left.value)
             break
         right = points[index]
@@ -109,19 +125,25 @@ class FuelStatistics(RecorderTask):
     def run(self, instance: Recorder) -> None:
         """Rebuild on attachment or a changed first register reading, otherwise patch hours."""
         entity_id = self.metadata["statistic_id"]
+        if history_too_long(self.points):
+            # Keep legacy receipts available for correction without expanding their span.
+            _LOGGER.warning("Skipping excessive vehicle history for %s", entity_id)
+            return
         with session_scope(session=instance.get_session()) as session:
             manager = instance.statistics_meta_manager
             existing = manager.get_many(session, statistic_ids={entity_id})
             _, metadata_id = manager.update_or_add(session, self.metadata, existing)
-            if (
+            rebuild = (
                 self.previous is None
+                or history_too_long(self.previous)
                 or entity_id not in existing
                 or (
                     self.baseline is not None
                     and first_known_value(self.previous)
                     != first_known_value(self.points)
                 )
-            ):
+            )
+            if rebuild:
                 session.execute(
                     delete(Statistics).where(Statistics.metadata_id == metadata_id)
                 )
@@ -130,10 +152,10 @@ class FuelStatistics(RecorderTask):
                         StatisticsShortTerm.metadata_id == metadata_id
                     )
                 )
-                hours = _changed_hours((), self.points)
-            else:
-                hours = _changed_hours(self.previous, self.points)
-                for chunk in batched(hours, 500):
+
+            hours = _changed_hours(() if rebuild else self.previous, self.points)
+            for chunk in batched(hours, 1000 if rebuild else 500):
+                if not rebuild:
                     session.execute(
                         delete(Statistics).where(
                             Statistics.metadata_id == metadata_id,
@@ -143,12 +165,13 @@ class FuelStatistics(RecorderTask):
                         )
                     )
 
-            for chunk in batched(self._rows(metadata_id, hours), 1000):
-                session.execute(insert(Statistics), list(chunk))
+                rows = list(self._rows(metadata_id, chunk))
+                if rows:
+                    session.execute(insert(Statistics), rows)
 
-    def _rows(self, metadata_id: int, hours: set[datetime]) -> Iterator[dict]:
+    def _rows(self, metadata_id: int, hours: tuple[datetime, ...]) -> Iterator[dict]:
         """Yield only covered hours and preserve gaps after deletions."""
-        for start in sorted(hours):
+        for start in hours:
             row = _hourly_value(self.points, start, baseline=self.baseline)
             if row is not None:
                 row.pop("start")
@@ -163,20 +186,24 @@ class FuelTypeHistory(RecorderTask):
     readings: tuple[FuelReading, ...]
 
     def run(self, instance: Recorder) -> None:
-        """Replace live updates with dated states and retain the sensor's attributes."""
+        """Replace live updates with dated states, reusing attributes when available."""
         with session_scope(session=instance.get_session()) as session:
             metadata_id = instance.states_meta_manager.get(
                 self.entity_id, session, True
             )
             if metadata_id is None:
-                return
+                if not any(reading.fuel_type for reading in self.readings):
+                    return
+                metadata = StatesMeta(entity_id=self.entity_id)
+                session.add(metadata)
+                session.flush()
+                metadata_id = metadata.metadata_id
             rows = session.execute(
                 select(States.state_id, States.attributes_id)
                 .where(States.metadata_id == metadata_id)
                 .order_by(States.state_id.desc())
             ).all()
-            if not rows:
-                return
+            attributes_id = rows[0].attributes_id if rows else None
             for chunk in batched((row.state_id for row in rows), 500):
                 session.execute(
                     update(States)
@@ -193,7 +220,7 @@ class FuelTypeHistory(RecorderTask):
                 session.add(
                     States(
                         metadata_id=metadata_id,
-                        attributes_id=rows[0].attributes_id,
+                        attributes_id=attributes_id,
                         state=reading.fuel_type or STATE_UNKNOWN,
                         last_updated_ts=timestamp,
                         last_changed_ts=timestamp,

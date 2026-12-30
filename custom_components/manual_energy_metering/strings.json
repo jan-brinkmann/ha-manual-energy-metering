@@ -149,6 +149,8 @@
       "invalid_gas_conversion": "Enter a positive, finite calorific value and volume correction factor.",
       "fuel_csv_header": "Include Datum, Spritmenge and either Teil-Km or Km-Stand in the CSV header.",
       "fuel_csv_unavailable": "Load the vehicle in Home Assistant before importing refuelings.",
+      "fuel_csv_ambiguous": "The match is ambiguous. Add trip distances or check the odometer readings for refuelings on the same day.",
+      "fuel_history_too_long": "The first and last entries must be no more than 100 years apart. Check both dates.",
       "fuel_csv_invalid": "Check the date, values and column count on line {line}.",
       "fuel_csv_currency": "Line {line} uses a different currency. Enter the cost in EUR.",
       "fuel_csv_fuel_type": "Check the fuel code on line {line}.",
@@ -191,6 +193,9 @@
     },
     "timestamp_exists": {
       "message": "Another reading already exists at the selected date and time."
+    },
+    "fuel_history_too_long": {
+      "message": "The first and last entries must be no more than 100 years apart. Check both dates."
     },
     "invalid_refueling": {
       "message": "Select a vehicle and enter a positive fuel volume and a trip distance. With a previous odometer reading, you can enter the current reading instead. Enter any cost in euros and cents."

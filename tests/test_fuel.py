@@ -26,9 +26,15 @@ try:
     from custom_components.manual_energy_metering import sensor as sensor_platform
     from custom_components.manual_energy_metering.const import DOMAIN
     from custom_components.manual_energy_metering.csv_transfer import CsvTransferError
-    from custom_components.manual_energy_metering.fuel import FuelMeter
+    from custom_components.manual_energy_metering.fuel import (
+        MAX_FUEL_HISTORY_YEARS,
+        FuelMeter,
+    )
     from custom_components.manual_energy_metering.fuel_csv import parse_fuel_csv
-    from custom_components.manual_energy_metering.fuel_history import _hourly_value
+    from custom_components.manual_energy_metering.fuel_history import (
+        _changed_hours,
+        _hourly_value,
+    )
     from custom_components.manual_energy_metering.interpolation import Reading
     from custom_components.manual_energy_metering.meter import ReadingError
     from custom_components.manual_energy_metering.websocket_api import (
@@ -101,6 +107,18 @@ class FuelCsvTests(unittest.TestCase):
             with self.subTest(row=row), self.assertRaises(CsvTransferError) as error:
                 parse_fuel_csv(header + first + row)
             self.assertEqual(error.exception.code, code)
+
+
+    def test_csv_rejects_excessive_history(self) -> None:
+        """Reject a mistyped year before an import can schedule millions of hourly rows."""
+        content = (
+            "Datum;Km-Stand;Teil-Km;Spritmenge\n"
+            "01.01.0025;1000;100;10\n"
+            "01.01.2025;1200;200;20\n"
+        )
+        with self.assertRaises(CsvTransferError) as error:
+            parse_fuel_csv(content)
+        self.assertEqual(error.exception.code, "fuel_history_too_long")
 
 
 class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
@@ -539,6 +557,115 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             await meter.async_import_readings([{**rows[2], "value": 900}])
         self.assertEqual(meter.readings, (first, second, last))
 
+    async def test_import_keeps_distinct_same_day_purchases(self) -> None:
+        """Match each row only once against the history that existed before this upload."""
+        content = (
+            "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten\n"
+            "01.01.2026;1000;100;10;20\n"
+            "01.01.2026;1000;0;10;18\n"
+        )
+        items = [row.as_dict(derived=False) for row in parse_fuel_csv(content)]
+        self.assertEqual(
+            await self.meter.async_import_readings(items),
+            {"added": 2, "updated": 0, "unchanged": 0},
+        )
+        self.assertEqual([row.amount for row in self.meter.readings], [20, 18])
+        self.assertEqual(self.meter.latest_reading.total_liters, 20)
+        self.assertEqual(self.meter.latest_reading.total_amount, 38)
+        self.assertEqual(
+            await self.meter.async_import_readings(items),
+            {"added": 0, "updated": 0, "unchanged": 2},
+        )
+
+    async def test_import_needs_matching_mileage(self) -> None:
+        """Compare an odometer-only row with the saved trip using the preceding mileage."""
+        meter = self.meter
+        await meter.async_add_reading(1000, _START, fields={**_RECEIPT, "trip_distance": 500})
+        await meter.async_add_reading(
+            None, _START + _HOUR, fields={"trip_distance": 100, "liters": 10}
+        )
+        before = meter.readings
+        content = "Datum;Km-Stand;Spritmenge;Kosten\n01.01.2026;1300;10;18\n"
+        items = [row.as_dict(derived=False) for row in parse_fuel_csv(content, existing=True)]
+        with self.assertRaises(ReadingError) as caught:
+            await meter.async_import_readings(items)
+        self.assertEqual(caught.exception.translation_key, "fuel_csv_ambiguous")
+        self.assertEqual(meter.readings, before)
+        self.assertEqual(
+            await meter.async_import_readings([{**items[0], "value": 1100}]),
+            {"added": 0, "updated": 1, "unchanged": 0},
+        )
+        self.assertEqual(meter.latest_reading.value, 1100)
+        self.assertEqual(meter.latest_reading.amount, 18)
+
+    async def test_import_rejects_ambiguous_mileage(self) -> None:
+        """A matching date and volume alone cannot identify a purchase."""
+        await self.meter.async_add_reading(
+            None, _START, fields={"trip_distance": 100, "liters": 10}
+        )
+        with self.assertRaises(ReadingError) as caught:
+            await self.meter.async_import_readings([
+                {"timestamp": _START + _HOUR, "value": 1000, "liters": 10, "amount": 18}
+            ])
+        self.assertEqual(caught.exception.translation_key, "fuel_csv_ambiguous")
+        self.assertIsNone(self.meter.latest_reading.amount)
+
+    async def test_import_uses_enriched_odometer_for_placement(self) -> None:
+        """Place a later purchase after a matched afternoon stop with a newly known odometer."""
+        afternoon = _START + 13 * _HOUR
+        await self.meter.async_add_reading(
+            None, afternoon, fields={"trip_distance": 100, "liters": 10}
+        )
+        content = (
+            "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten\n"
+            "01.01.2026;1000;100;10;20\n"
+            "01.01.2026;1200;;20;30\n"
+        )
+        items = [row.as_dict(derived=False) for row in parse_fuel_csv(content)]
+        self.assertEqual(
+            await self.meter.async_import_readings(items),
+            {"added": 1, "updated": 1, "unchanged": 0},
+        )
+        first, second = self.meter.readings
+        self.assertEqual((first.timestamp, first.value), (afternoon, 1000))
+        self.assertGreater(second.timestamp, afternoon)
+        self.assertEqual(second.distance, 200)
+
+    async def test_history_limit_applies_to_combined_timeline(self) -> None:
+        """Reject an oversized merge and manual edits before writing or notifying sensors."""
+        meter = self.meter
+        await meter.async_add_reading(1000, _START, fields={**_RECEIPT, "trip_distance": 100})
+        last_hour = _START.replace(year=_START.year + MAX_FUEL_HISTORY_YEARS)
+        await meter.async_add_reading(1100, last_hour, fields=_RECEIPT)
+        before = meter.readings
+        listener = Mock()
+        meter.async_add_listener(listener)
+        with patch.object(meter._store, "async_save") as save:
+            with self.assertRaises(ReadingError) as caught:
+                await meter.async_import_readings([
+                    {"timestamp": last_hour + _HOUR, "value": 1200, **_RECEIPT}
+                ])
+            self.assertEqual(caught.exception.translation_key, "fuel_history_too_long")
+            with self.assertRaises(ReadingError):
+                await meter.async_add_reading(1200, last_hour + _HOUR, fields=_RECEIPT)
+            save.assert_not_called()
+        listener.assert_not_called()
+        self.assertEqual(meter.readings, before)
+
+    async def test_long_vehicle_history(self) -> None:
+        """Import several decades and stream the affected hours without duplicates."""
+        rows = parse_fuel_csv(
+            "Datum;Km-Stand;Teil-Km;Spritmenge\n"
+            "01.01.1990;1000;100;10\n"
+            "01.01.2026;1500;500;40\n"
+        )
+        await self.meter.async_import_readings([row.as_dict(derived=False) for row in rows])
+        points = self.meter.series("value")
+        hours = _changed_hours((), points)
+        self.assertEqual(next(hours), points[0].timestamp)
+        self.assertEqual(next(hours), points[0].timestamp + _HOUR)
+        self.assertEqual(next(hours), points[0].timestamp + 2 * _HOUR)
+
     async def test_same_day_import(self) -> None:
         """Insert an earlier stop without shifting a matched local timestamp."""
         meter = self.meter
@@ -573,6 +700,26 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             await meter.async_import_readings([extra[0].as_dict(derived=False)])
             self.assertEqual(meter.latest_reading.distance, 300)
             self.assertIsNone(meter.latest_reading.amount)
+
+    async def test_history_links_include_isolated_final_measurements(self) -> None:
+        """Extend only the links whose final point starts a new hourly measurement."""
+        meter = self.meter
+        meter.entity_ids.update(
+            value="sensor.odometer", consumption="sensor.consumption",
+            amount="sensor.amount", fuel_type="sensor.fuel_type",
+        )
+        end = _START + 12 * _HOUR
+        await meter.async_import_readings([
+            {"timestamp": _START, "value": 1000, "initial": True},
+            {"timestamp": end, "value": 1500, **_RECEIPT},
+        ])
+        links = _meter_payload(meter)["history_urls"]
+        for field in ("consumption", "amount", "fuel_type", "value"):
+            query = parse_qs(urlsplit(links[field]).query)
+            expected = end if field == "value" else end + _HOUR
+            self.assertEqual(datetime.fromisoformat(query["end_date"][0]), expected)
+        self.assertEqual(_hourly_value(meter.series("consumption"), end)["mean"], 8)
+        self.assertIsNone(_hourly_value(meter.series("value"), end))
 
     async def test_history_gaps(self) -> None:
         """Keep zero-distance stops as boundaries for both distance-dependent measurements."""
@@ -859,3 +1006,17 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         stats, changes = await history()
         self.assertFalse(stats)
         self.assertFalse(changes)
+
+        # A historical fuel grade must be recoverable even after all live rows are gone.
+        await meter.async_add_reading(1000, _START, fields={"liters": 20, "trip_distance": 250})
+        await meter.async_add_reading(1500, end, fields={"liters": 40})
+        _, changes = await history()
+        self.assertFalse(changes)
+        self.assertEqual(hass.states.get(ids["fuel_type"]).state, "unknown")
+        await meter.async_update_reading(
+            _START, 1000, _START,
+            fields={"liters": 20, "trip_distance": 250, "fuel_type": "Diesel"},
+        )
+        _, changes = await history()
+        self.assertEqual([row.state for row in changes], ["Diesel", "unknown"])
+        self.assertEqual([row.last_updated for row in changes], [_START, end])

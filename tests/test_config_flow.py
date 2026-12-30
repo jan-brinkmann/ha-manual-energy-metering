@@ -224,6 +224,13 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(entry.title, "Car")
             self.assertEqual(entry.runtime_data.readings, readings)
             self.assertFalse(uploads.has_file(invalid))
+            excessive = upload("Datum;Teil-Km;Spritmenge\n02.03.2145;300;20\n")
+            retry = await self.entries.flow.async_configure(
+                retry["flow_id"], {"name": "Other", "fuel_csv": excessive}
+            )
+            self.assertEqual(retry["errors"], {"fuel_csv": "fuel_history_too_long"})
+            self.assertEqual(entry.runtime_data.readings, readings)
+            self.assertEqual(entry.title, "Car")
             partial = upload("Datum;Teil-Km;Spritmenge\n02.03.2025;300;20\n")
             result = await self.entries.flow.async_configure(
                 retry["flow_id"], {"name": "Car", "fuel_csv": partial}
@@ -232,9 +239,15 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(entry.runtime_data.latest_reading.amount)
             self.assertFalse(uploads.has_file(partial))
             form = await self._open_form()
+            ambiguous = upload("Datum;Km-Stand;Spritmenge;Kosten\n02.03.2025;1900;20;40\n")
+            retry = await self.entries.flow.async_configure(
+                form["flow_id"], {"name": "Car", "fuel_csv": ambiguous}
+            )
+            self.assertEqual(retry["errors"], {"fuel_csv": "fuel_csv_ambiguous"})
+            self.assertIsNone(entry.runtime_data.latest_reading.amount)
             complete = upload("Datum;Teil-Km;Spritmenge;Kosten\n02.03.2025;300;20;30\n")
             result = await self.entries.flow.async_configure(
-                form["flow_id"], {"name": "Car", "fuel_csv": complete}
+                retry["flow_id"], {"name": "Car", "fuel_csv": complete}
             )
             self.assertEqual(
                 result["description_placeholders"], {"added": "0", "updated": "1", "unchanged": "0"}

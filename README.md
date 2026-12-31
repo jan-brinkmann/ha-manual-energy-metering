@@ -250,7 +250,19 @@ refueling. It defaults to `true`. Adding a refueling at the same timestamp
 replaces the previous entry. Use `manual_energy_metering.delete_reading`
 with the stored timestamp to remove it.
 
-### Import refuelings from CSV
+### Export and import refuelings as CSV
+
+Select **Export CSV** on the vehicle overview to download all refuelings.
+The file includes all 22 columns of the vehicle format. Unused columns such
+as `Reifen`, `Tankstelle` and `Verbrauch` stay empty. The integration
+recalculates consumption on import.
+
+The export writes the local date in `Datum` and the time in `Bemerkung`.
+It quotes both `Währung` and `Bemerkung`. The import recognizes `18:47 Uhr`
+and `18:47` within free text such as `Refueled at 18:47 Uhr on the way home`.
+If a remark contains different times, the import reports the affected line.
+It sets seconds to zero for new entries and assigns
+distinct seconds to entries in the same minute. It preserves stored times.
 
 Choose **Import refuelings** when creating a vehicle. For an existing vehicle,
 open the integration under **Settings → Devices & services** and select
@@ -260,9 +272,9 @@ additional columns. The first and last entries in the vehicle's history,
 including stored entries, must be no more than 100 years apart.
 
 ```csv
-Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff
-23.02.2010;1500;500;40,00;68,40;EUR;1;7
-03.02.2010;1000;;;;EUR;3;7
+Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff;Bemerkung
+23.02.2010;1500;500;40,00;68,40;"EUR";1;7;"18:47 Uhr"
+03.02.2010;1000;;;;"";3;7;"08:15 Uhr"
 ```
 
 The CSV requires the date (`Datum`, `DD.MM.YYYY`), fuel volume (`Spritmenge`)
@@ -277,7 +289,8 @@ The `Tankart` column marks full refuelings with `1` and partial ones with `2`.
 When the value is missing, the integration assumes a full tank. An initial
 refueling (`3`) without a volume or cost supplies the starting odometer reading.
 The import skips invalidated entries (`0`). For example, fuel codes `7` and
-`20` represent Super and E10.
+`20` represent Super and E10. For custom fuel grades, `Kraftstoff` contains
+the entered name.
 
 The import matches each row against previously saved refuelings by local date,
 liters and odometer reading. If an odometer reading is missing, it compares
@@ -288,9 +301,10 @@ total or tank status and recalculates sensor values. Reimporting a CSV can add
 the tank status to older entries that lack it. The result shows the number of entries
 added, updated and left unchanged.
 
-New entries receive timestamps in Home Assistant's time zone at one-minute
-intervals starting at noon, adjusted to preserve odometer order. If an import
-fails, correct the file and upload it again.
+The import uses Home Assistant's time zone. When a remark contains no time,
+the import assigns times at one-minute intervals
+starting at noon, adjusted to preserve odometer order. If an import fails,
+correct the file and upload it again.
 
 ### Convert gas volume and energy
 

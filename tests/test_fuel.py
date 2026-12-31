@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import logging
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -30,7 +32,10 @@ try:
         MAX_FUEL_HISTORY_YEARS,
         FuelMeter,
     )
-    from custom_components.manual_energy_metering.fuel_csv import parse_fuel_csv
+    from custom_components.manual_energy_metering.fuel_csv import (
+        export_fuel_csv,
+        parse_fuel_csv,
+    )
     from custom_components.manual_energy_metering.fuel_history import (
         _changed_hours,
         _hourly_value,
@@ -40,6 +45,7 @@ try:
     from custom_components.manual_energy_metering.websocket_api import (
         _meter_payload,
         websocket_card_add_reading,
+        websocket_export_readings,
         websocket_update_reading,
     )
 except ModuleNotFoundError as err:
@@ -91,6 +97,148 @@ class FuelCsvTests(unittest.TestCase):
         self.assertAlmostEqual(first.consumption, 3650 / 420)
         self.assertEqual(first.consumption, second.consumption)
         self.assertAlmostEqual(second.average_consumption, 3650 / 420)
+
+    def test_export_and_reimport(self) -> None:
+        """Round-trip the full export layout, local times, optional fields and fuel grades."""
+        with patch(
+            "homeassistant.util.dt.get_default_time_zone",
+            return_value=ZoneInfo("Europe/Berlin"),
+        ):
+            readings = parse_fuel_csv(
+                "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Tankart;Kraftstoff;Bemerkung\n"
+                "30.03.2024;1000;;;;3;7;23:41\n"
+                "31.03.2024;1300;;24,125;36;2;1;00:05\n"
+                '31.03.2024;1400;100;12,5;0;1;"Eigene Sorte; ""E5""";18:47\n'
+                "01.04.2024;;150;10;;1;;06:23\n"
+            )
+            content = export_fuel_csv(readings)
+            self.assertEqual(parse_fuel_csv(content), readings)
+            self.assertEqual(parse_fuel_csv(content.replace(" Uhr", "")), readings)
+        self.assertEqual(
+            readings[1].timestamp, datetime(2024, 3, 30, 23, 5, tzinfo=UTC)
+        )
+        self.assertEqual(
+            readings[2].timestamp, datetime(2024, 3, 31, 16, 47, tzinfo=UTC)
+        )
+        self.assertIn(';36,00;"EUR";2;;;;1;"00:05 Uhr";', content)
+        self.assertIn(';"";3;;;;7;"23:41 Uhr";', content)
+        reader = csv.DictReader(
+            io.StringIO(content.removeprefix("\ufeff")), delimiter=";"
+        )
+        self.assertEqual(
+            ";".join(reader.fieldnames),
+            "Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Reifen;Strecken;"
+            "Fahrweise;Kraftstoff;Bemerkung;Verbrauch;BC-Verbrauch;BC-Spritmenge;"
+            "BC-Geschwindigkeit;Tankstelle;Land;Großraum;Ort;Breitengrad;Längengrad",
+        )
+        rows = list(reader)
+        self.assertEqual(
+            [row["Bemerkung"] for row in rows],
+            ["06:23 Uhr", "18:47 Uhr", "00:05 Uhr", "23:41 Uhr"],
+        )
+        self.assertEqual([row["Tankart"] for row in rows], ["1", "1", "2", "3"])
+        self.assertEqual(rows[1]["Kosten"], "0,00")
+        self.assertEqual(rows[2]["Spritmenge"], "24,125")
+        self.assertEqual(rows[2]["Kraftstoff"], "1")
+        self.assertEqual(rows[2]["Teil-Km"], "")
+        self.assertEqual(rows[0]["Km-Stand"], "")
+        self.assertEqual(rows[0]["Kosten"], "")
+        used = {
+            "Datum",
+            "Km-Stand",
+            "Teil-Km",
+            "Spritmenge",
+            "Kosten",
+            "Währung",
+            "Tankart",
+            "Kraftstoff",
+            "Bemerkung",
+        }
+        self.assertTrue(
+            all(
+                not value
+                for row in rows
+                for key, value in row.items()
+                if key not in used
+            )
+        )
+
+    def test_remarks_and_missing_times(self) -> None:
+        """Keep ordinary remarks and date-only rows compatible with explicit local times."""
+        content = (
+            "Datum;Km-Stand;Teil-Km;Spritmenge;Bemerkung\n"
+            "01.01.2026;1000;100;10;Nürburgring\n"
+            "01.01.2026;1100;100;12;\n"
+            "01.01.2026;1200;200;20;12:00\n"
+            "01.01.2026;1400;200;20;Uhrzeit: 18:47\n"
+        )
+        with patch("homeassistant.util.dt.DEFAULT_TIME_ZONE", new=UTC):
+            first, earlier, second, third = parse_fuel_csv(content)
+        self.assertEqual(first.timestamp, _START + timedelta(hours=11, minutes=58))
+        self.assertEqual(earlier.timestamp, _START + timedelta(hours=11, minutes=59))
+        self.assertEqual(second.timestamp, _START + 12 * _HOUR)
+        self.assertEqual(third.timestamp, _START + timedelta(hours=18, minutes=47))
+        with self.assertRaises(CsvTransferError) as error:
+            parse_fuel_csv(content.replace("18:47", "25:61"))
+        self.assertEqual(error.exception.code, "fuel_csv_invalid")
+        self.assertEqual(str(error.exception), "5")
+
+    def test_times_in_free_text_remarks(self) -> None:
+        """Use embedded local times and ignore numbers embedded in receipt IDs."""
+        content = (
+            "Datum;Teil-Km;Spritmenge;Bemerkung\n"
+            "01.01.2026;100;10;Beleg 123:45\n"
+            '02.01.2026;100;10;"Rückfahrt; um 18:47 Uhr getankt"\n'
+            "03.01.2026;100;10;An der Autobahn (9:05) vollgetankt\n"
+            "04.01.2026;100;10;Uhrzeit:00:05 Uhr, Beleg von 0:05\n"
+        )
+        with patch(
+            "homeassistant.util.dt.get_default_time_zone",
+            return_value=ZoneInfo("Europe/Berlin"),
+        ):
+            first, second, third, fourth = parse_fuel_csv(content)
+        self.assertFalse(first.time_from_csv)
+        self.assertEqual(first.timestamp, datetime(2026, 1, 1, 11, tzinfo=UTC))
+        self.assertEqual(second.timestamp, datetime(2026, 1, 2, 17, 47, tzinfo=UTC))
+        self.assertEqual(third.timestamp, datetime(2026, 1, 3, 8, 5, tzinfo=UTC))
+        self.assertEqual(fourth.timestamp, datetime(2026, 1, 3, 23, 5, tzinfo=UTC))
+
+    def test_conflicting_times_in_remark(self) -> None:
+        """Report the CSV line when the remark contains two distinct times."""
+        with self.assertRaises(CsvTransferError) as error:
+            parse_fuel_csv(
+                "Datum;Teil-Km;Spritmenge;Bemerkung\n"
+                "01.01.2026;100;10;Zwischen 18:47 Uhr und 19:00 Uhr\n"
+            )
+        self.assertEqual(error.exception.code, "fuel_csv_multiple_times")
+        self.assertEqual(str(error.exception), "2")
+
+    def test_multiple_receipts_in_one_minute(self) -> None:
+        """Retain distinct receipts and their order when the export omits seconds."""
+        readings = FuelMeter.parse_readings(
+            [
+                {
+                    "timestamp": _START + timedelta(seconds=15),
+                    "liters": 10,
+                    "trip_distance": 100,
+                    "amount": 20,
+                    "full_tank": False,
+                },
+                {
+                    "timestamp": _START + timedelta(seconds=45),
+                    "liters": 20,
+                    "trip_distance": 0,
+                    "amount": 38,
+                    "full_tank": True,
+                },
+            ]
+        )
+        restored = parse_fuel_csv(export_fuel_csv(readings))
+        self.assertEqual([row.amount for row in restored], [20, 38])
+        self.assertEqual(
+            [row.timestamp for row in restored], [_START, _START + timedelta(seconds=1)]
+        )
+        self.assertEqual([row.consumption for row in restored], [30, 30])
 
     def test_invalid_export(self) -> None:
         """Reject an invalid file atomically, including a bad row after a valid one."""
@@ -191,6 +339,50 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(restored.latest_reading.consumption)
         self.assertIsNone(restored.latest_reading.average_consumption)
         self.assertIsNone(restored.latest_reading.average_cost_per_100km)
+
+    async def test_vehicle_csv_download_and_reimport(self) -> None:
+        """Export every page and preserve saved seconds when reimporting a timed CSV."""
+        self.hass.config_entries = Mock()
+        self.hass.config_entries.async_get_entry.return_value = SimpleNamespace(
+            domain=DOMAIN, state=ConfigEntryState.LOADED, runtime_data=self.meter
+        )
+        for index in range(12):
+            await self.meter.async_add_reading(
+                1000 + index * 100,
+                _START + timedelta(days=index, hours=18, minutes=47, seconds=23),
+                fields={**_RECEIPT, "trip_distance": 100, "full_tank": True},
+            )
+        payload = _meter_payload(self.meter)
+        self.assertEqual(payload["available_units"], ("km",))
+        self.assertLess(len(payload["readings"]), 12)
+        connection = Mock()
+        connection.user.is_admin = True
+        websocket_export_readings(
+            self.hass,
+            connection,
+            {
+                "type": f"{DOMAIN}/readings/export",
+                "id": 1,
+                "config_entry_id": "car",
+                "unit": "km",
+            },
+        )
+        await self.hass.async_block_till_done(wait_background_tasks=True)
+        connection.send_result.assert_called_once()
+        exported = connection.send_result.call_args.args[1]
+        self.assertEqual(exported["filename"], "manual-energy-metering-car.csv")
+        rows = parse_fuel_csv(exported["content"], existing=True)
+        self.assertEqual(len(rows), 12)
+        before = self.meter.readings
+        for saved, exported_row in zip(before, rows, strict=True):
+            self.assertEqual(exported_row.timestamp, saved.timestamp.replace(second=0))
+            self.assertEqual(exported_row.fuel_type, saved.fuel_type)
+        items = [row.as_dict(derived=False) for row in rows]
+        self.assertEqual(
+            await self.meter.async_import_readings(items),
+            {"added": 0, "updated": 0, "unchanged": 12},
+        )
+        self.assertEqual(self.meter.readings, before)
 
     async def test_initial_odometer_edit(self) -> None:
         """Correct a CSV starting point through the panel command without creating a purchase."""

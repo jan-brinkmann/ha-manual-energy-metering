@@ -129,17 +129,17 @@
           "fuel_csv": "CSV-Datei (optional)"
         },
         "data_description": {
-          "fuel_csv": "UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ und Kosten in EUR."
+          "fuel_csv": "UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ, Uhrzeit in Bemerkung als HH:MM und Kosten in EUR."
         }
       },
       "fuel_import": {
         "title": "Tankvorgänge importieren",
-        "description": "Wähle eine CSV-Datei mit deinen bisherigen Tankvorgängen aus oder lass das Feld leer, um ein Fahrzeug ohne Tankvorgänge anzulegen. Die Datei enthält ein Datum pro Eintrag. Der Import setzt die Uhrzeit auf 12:00 Uhr und ordnet weitere Einträge desselben Tages im Minutenabstand nach Kilometerstand.",
+        "description": "Wähle eine CSV-Datei mit deinen Tankvorgängen aus oder lass das Feld leer, um ein Fahrzeug ohne Tankvorgänge anzulegen. Der Import liest die Uhrzeit aus der Spalte Bemerkung. Fehlt sie, vergibt er Uhrzeiten ab 12:00 Uhr in der Reihenfolge der Kilometerstände.",
         "data": {
           "fuel_csv": "CSV-Datei (optional)"
         },
         "data_description": {
-          "fuel_csv": "UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ und Kosten in EUR."
+          "fuel_csv": "UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ, Uhrzeit in Bemerkung als HH:MM und Kosten in EUR."
         }
       }
     },
@@ -151,7 +151,8 @@
       "fuel_csv_unavailable": "Lade das Fahrzeug in Home Assistant, bevor du Tankvorgänge importierst.",
       "fuel_csv_ambiguous": "Die Zuordnung ist mehrdeutig. Ergänze die Tageskilometer oder prüfe die Kilometerstände der Tankvorgänge am selben Tag.",
       "fuel_history_too_long": "Zwischen dem ersten und dem letzten Eintrag dürfen höchstens 100 Jahre liegen. Prüfe beide Datumsangaben.",
-      "fuel_csv_invalid": "Prüfe Datum, Werte und Spaltenzahl in Zeile {line}.",
+      "fuel_csv_invalid": "Prüfe Datum, Uhrzeit, Werte und Spaltenzahl in Zeile {line}.",
+      "fuel_csv_multiple_times": "Die Bemerkung in Zeile {line} enthält mehrere unterschiedliche Uhrzeiten. Lass nur die Uhrzeit des Tankvorgangs stehen.",
       "fuel_csv_currency": "Gib die Kosten in Zeile {line} in EUR an.",
       "fuel_csv_fuel_type": "Prüfe die Kraftstoffnummer in Zeile {line}.",
       "fuel_csv_size": "Wähle eine CSV-Datei mit bis zu 20 MiB und 1 bis 100.000 Einträgen.",

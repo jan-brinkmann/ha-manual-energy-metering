@@ -129,17 +129,17 @@
           "fuel_csv": "CSV file (optional)"
         },
         "data_description": {
-          "fuel_csv": "Use UTF-8, semicolons, dates in DD.MM.YYYY format and costs in EUR."
+          "fuel_csv": "Use UTF-8, semicolons, dates in DD.MM.YYYY format, times in Bemerkung as HH:MM and costs in EUR."
         }
       },
       "fuel_import": {
         "title": "Import refuelings",
-        "description": "Select a CSV file with your refuelings or leave this field empty to start with an empty vehicle. The import assigns noon to the first record on each date and adds one minute for each subsequent record in odometer order.",
+        "description": "Select a CSV file with your refuelings or leave the field empty to start with an empty vehicle. The import reads the time from the Bemerkung column. For entries without a time, it assigns times starting at noon in odometer order.",
         "data": {
           "fuel_csv": "CSV file (optional)"
         },
         "data_description": {
-          "fuel_csv": "Use UTF-8, semicolons, dates in DD.MM.YYYY format and costs in EUR."
+          "fuel_csv": "Use UTF-8, semicolons, dates in DD.MM.YYYY format, times in Bemerkung as HH:MM and costs in EUR."
         }
       }
     },
@@ -151,7 +151,8 @@
       "fuel_csv_unavailable": "Load the vehicle in Home Assistant before importing refuelings.",
       "fuel_csv_ambiguous": "The match is ambiguous. Add trip distances or check the odometer readings for refuelings on the same day.",
       "fuel_history_too_long": "The first and last entries must be no more than 100 years apart. Check both dates.",
-      "fuel_csv_invalid": "Check the date, values and column count on line {line}.",
+      "fuel_csv_invalid": "Check the date, time, values and column count on line {line}.",
+      "fuel_csv_multiple_times": "The remark on line {line} contains different times. Keep only the refueling time.",
       "fuel_csv_currency": "Line {line} uses a different currency. Enter the cost in EUR.",
       "fuel_csv_fuel_type": "Check the fuel code on line {line}.",
       "fuel_csv_size": "Choose a non-empty CSV file up to 20 MiB with at most 100,000 records.",

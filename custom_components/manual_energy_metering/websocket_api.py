@@ -42,6 +42,7 @@ from .csv_transfer import (
     export_statistics_csv,
 )
 from .fuel import FUEL_FIELDS, FuelMeter
+from .fuel_csv import export_fuel_csv
 from .fuel_history import has_isolated_endpoint
 from .interpolation import ONE_HOUR, hourly_consumption, paginate_readings
 from .meter import ManualEnergyMetering, ReadingError
@@ -165,6 +166,7 @@ def _meter_payload(
             "name": meter.name,
             CONF_METER_TYPE: meter.meter_type,
             "unit": meter.unit,
+            "available_units": (meter.unit,),
             "fuel_types": FUEL_TYPES,
             "reading_count": len(all_readings),
             "page": page,
@@ -393,7 +395,48 @@ async def websocket_set_secondary_unit(
     connection.send_result(msg["id"], _meter_payload(meter, msg.get("page")))
 
 
-@callback
+def _export_utility_csv(meter: ManualEnergyMetering, target_unit: str) -> str:
+    """Convert utility readings or rebuild imported hourly statistics for export."""
+    converted_baseline = convert_meter_value(
+        meter.statistics_baseline,
+        meter.meter_type,
+        meter.unit,
+        target_unit,
+        gas_conversion=meter.gas_conversion,
+    )
+    converted_readings = convert_readings_unit(
+        meter.readings,
+        meter.meter_type,
+        meter.unit,
+        target_unit,
+        gas_conversion=meter.gas_conversion,
+    )
+    if meter.statistics_import_source:
+        excluded = meter.excluded_statistics_hours
+        statistics = tuple(
+            CsvStatisticsHour(
+                start=bucket.start,
+                end=bucket.start + timedelta(hours=1),
+                state=bucket.cumulative + converted_baseline,
+                change=bucket.consumption,
+                sum=bucket.cumulative,
+            )
+            for bucket in hourly_consumption(converted_readings, converted_baseline)
+            if bucket.start not in excluded
+        )
+        if statistics:
+            return export_statistics_csv(
+                meter.name,
+                meter.meter_type,
+                target_unit,
+                meter.statistics_import_source,
+                statistics,
+            )
+    return export_meter_csv(
+        meter.name, meter.meter_type, target_unit, converted_readings
+    )
+
+
 @websocket_api.require_admin
 @websocket_api.websocket_command(
     {
@@ -402,71 +445,23 @@ async def websocket_set_secondary_unit(
         vol.Optional(CONF_UNIT): str,
     }
 )
-def websocket_export_readings(
+@websocket_api.async_response
+async def websocket_export_readings(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Export original readings or imported history in the selected CSV unit."""
+    """Export all vehicle receipts or utility readings in the requested unit."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
-        return
-    if isinstance(meter, FuelMeter):
-        connection.send_error(msg["id"], "csv_invalid_meter", "Select a utility meter.")
         return
     try:
         target_unit = str(msg.get(CONF_UNIT, meter.unit)).strip()
-        converted_baseline = convert_meter_value(
-            meter.statistics_baseline,
-            meter.meter_type,
-            meter.unit,
-            target_unit,
-            gas_conversion=meter.gas_conversion,
-        )
-        converted_readings = convert_readings_unit(
-            meter.readings,
-            meter.meter_type,
-            meter.unit,
-            target_unit,
-            gas_conversion=meter.gas_conversion,
-        )
-        if meter.statistics_import_source:
-            excluded = meter.excluded_statistics_hours
-            statistics = tuple(
-                CsvStatisticsHour(
-                    start=bucket.start,
-                    end=bucket.start + timedelta(hours=1),
-                    state=bucket.cumulative + converted_baseline,
-                    change=bucket.consumption,
-                    sum=bucket.cumulative,
-                )
-                for bucket in hourly_consumption(
-                    converted_readings, converted_baseline
-                )
-                if bucket.start not in excluded
-            )
-            content = (
-                export_statistics_csv(
-                    meter.name,
-                    meter.meter_type,
-                    target_unit,
-                    meter.statistics_import_source,
-                    statistics,
-                )
-                if statistics
-                else export_meter_csv(
-                    meter.name,
-                    meter.meter_type,
-                    target_unit,
-                    converted_readings,
-                )
-            )
+        if isinstance(meter, FuelMeter):
+            if target_unit != meter.unit:
+                raise CsvTransferError("csv_invalid_meter", "Vehicle exports use km.")
+            content = await hass.async_add_executor_job(export_fuel_csv, meter.readings)
         else:
-            content = export_meter_csv(
-                meter.name,
-                meter.meter_type,
-                target_unit,
-                converted_readings,
-            )
+            content = _export_utility_csv(meter, target_unit)
     except CsvTransferError as err:
         connection.send_error(msg["id"], err.code, str(err))
         return

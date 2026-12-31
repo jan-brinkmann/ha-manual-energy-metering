@@ -1,10 +1,13 @@
-"""Import date-only vehicle histories from semicolon-separated fuel exports."""
+"""Exchange vehicle histories as semicolon-separated fuel receipts."""
 
 from __future__ import annotations
 
 import csv
 import io
-from datetime import datetime, timedelta
+import re
+from collections.abc import Sequence
+from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from homeassistant.components.file_upload import process_uploaded_file
@@ -20,6 +23,30 @@ from .csv_transfer import (
 )
 from .fuel import FuelMeter, FuelReading, history_too_long
 
+FUEL_CSV_COLUMNS = (
+    "Datum",
+    "Km-Stand",
+    "Teil-Km",
+    "Spritmenge",
+    "Kosten",
+    "Währung",
+    "Tankart",
+    "Reifen",
+    "Strecken",
+    "Fahrweise",
+    "Kraftstoff",
+    "Bemerkung",
+    "Verbrauch",
+    "BC-Verbrauch",
+    "BC-Spritmenge",
+    "BC-Geschwindigkeit",
+    "Tankstelle",
+    "Land",
+    "Großraum",
+    "Ort",
+    "Breitengrad",
+    "Längengrad",
+)
 _FUEL_NAMES = {
     "1": "Diesel",
     "2": "Biodiesel",
@@ -44,6 +71,10 @@ _FUEL_NAMES = {
     "25": "GTL Diesel",
     "26": "HVO100",
 }
+_FUEL_CODES = {name: code for code, name in _FUEL_NAMES.items()}
+_TIME = re.compile(
+    r"(?<!\w)(?<!\d:)([0-9]{1,2}):([0-9]{2})(?:Uhr\b|(?![\w:]))", re.IGNORECASE
+)
 _COLUMN_ALIASES = {
     "tachostand": "km-stand",
     "distanz": "teil-km",
@@ -57,12 +88,85 @@ _COLUMNS = _REQUIRED | {
     "währung",
     "tankart",
     "kraftstoff",
+    "bemerkung",
 }
+
+
+def _format_number(value: float | None) -> str:
+    """Write decimal commas with at least two places and preserve extra precision."""
+    if value is None:
+        return ""
+    whole, _, fraction = format(Decimal(str(value)), "f").partition(".")
+    return f"{whole},{fraction.ljust(2, '0')}"
+
+
+def _fuel_code(name: str | None) -> str:
+    """Use standard codes when available and escape custom grades for spreadsheets."""
+    if not name:
+        return ""
+    if name in _FUEL_CODES:
+        return _FUEL_CODES[name]
+    if name.isdecimal() or name.startswith(("=", "+", "-", "@", "'")):
+        return "'" + name
+    return name
+
+
+def _csv_cell(column: str, value: str) -> str:
+    """Always quote currency and remarks, escaping special characters in any field."""
+    if column in {"Währung", "Bemerkung"} or any(char in value for char in ';"\r\n'):
+        return '"' + value.replace('"', '""') + '"'
+    return value
+
+
+def export_fuel_csv(readings: Sequence[FuelReading]) -> str:
+    """Export all receipts in local time, leaving unused columns empty.
+
+    Raise CsvTransferError if the file would exceed the import limits.
+    """
+    if len(readings) > MAX_CSV_READINGS:
+        raise CsvTransferError("csv_too_many_readings", "Too many refuelings.")
+    output = io.StringIO(newline="")
+    output.write(";".join(FUEL_CSV_COLUMNS) + "\r\n")
+    zone = dt_util.get_default_time_zone()
+    # Keep chronological order within a minute when two purchases lose their seconds.
+    ordered = sorted(
+        readings,
+        key=lambda item: item.timestamp.replace(second=0, microsecond=0),
+        reverse=True,
+    )
+    for reading in ordered:
+        point = reading.timestamp.astimezone(zone)
+        kind = "1" if reading.full_tank else "2"
+        row = {
+            "Datum": point.strftime("%d.%m.%Y"),
+            "Km-Stand": _format_number(reading.value),
+            "Teil-Km": _format_number(reading.trip_distance),
+            "Spritmenge": _format_number(reading.liters),
+            "Kosten": _format_number(reading.amount),
+            "Währung": "EUR" if reading.amount is not None else "",
+            "Tankart": "3" if reading.liters is None else kind,
+            "Kraftstoff": _fuel_code(reading.fuel_type),
+            "Bemerkung": point.strftime("%H:%M Uhr"),
+        }
+        cells = (_csv_cell(column, row.get(column, "")) for column in FUEL_CSV_COLUMNS)
+        output.write(";".join(cells) + "\r\n")
+    content = "\ufeff" + output.getvalue()
+    if len(content.encode("utf-8")) > MAX_CSV_BYTES:
+        raise CsvTransferError("csv_invalid_size", "The CSV file is too large.")
+    return content
 
 
 def _number(value: str) -> float | None:
     """Parse a decimal comma or point without grouping, preserving blank fields."""
     return parse_csv_value(value.replace(",", ".")) if value else None
+
+
+def _remark_time(remark: str, line: int) -> tuple[int, int] | None:
+    """Extract the local time from free text or report conflicting times on this line."""
+    times = {(int(match[1]), int(match[2])) for match in _TIME.finditer(remark)}
+    if len(times) > 1:
+        raise CsvTransferError("fuel_csv_multiple_times", str(line))
+    return next(iter(times), None)
 
 
 def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
@@ -72,10 +176,15 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
         return None
     if kind and kind not in {"1", "2", "3"}:
         raise CsvTransferError("fuel_csv_invalid", str(line))
+    clock = _remark_time(row.get("bemerkung", ""), line)
+    hour, minute = clock or (12, 0)
     try:
+        zone = dt_util.get_default_time_zone()
         point = datetime.strptime(row["datum"], "%d.%m.%Y").replace(
-            hour=12, tzinfo=dt_util.get_default_time_zone()
+            hour=hour, minute=minute, tzinfo=zone
         )
+        if clock and dt_util.as_utc(point).astimezone(zone) != point:
+            raise ValueError("Nonexistent local time")
         odometer = _number(row.get("km-stand", ""))
         trip = _number(row.get("teil-km", ""))
         liters = _number(row["spritmenge"])
@@ -94,11 +203,12 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
     ):
         raise CsvTransferError("fuel_csv_currency", str(line))
     fuel_code = row.get("kraftstoff", "")
-    fuel_type = _FUEL_NAMES.get(fuel_code)
-    if fuel_type is None and fuel_code:
+    if fuel_code.isdecimal() and fuel_code not in _FUEL_NAMES:
         raise CsvTransferError("fuel_csv_fuel_type", str(line))
+    fuel_type = _FUEL_NAMES.get(fuel_code, fuel_code.removeprefix("'")) or None
     return {
         "timestamp": point,
+        "time_from_csv": clock is not None,
         "value": odometer,
         "trip_distance": None if initial else trip,
         "liters": None if initial else liters,
@@ -110,7 +220,7 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
 
 
 def parse_fuel_csv(content: str, *, existing: bool = False) -> list[FuelReading]:
-    """Validate a vehicle export and assign distinct local times in odometer order.
+    """Validate a vehicle export and use local times from the remarks when present.
 
     For an existing vehicle, defer trip validation until the stored history is available.
     """
@@ -118,6 +228,8 @@ def parse_fuel_csv(content: str, *, existing: bool = False) -> list[FuelReading]
     rows = []
     try:
         header = [cell.strip().casefold() for cell in next(reader, [])]
+        if header:
+            header[0] = header[0].removeprefix("\ufeff")
         columns = [_COLUMN_ALIASES.get(key, key) for key in header]
         if (
             not _REQUIRED.issubset(columns)
@@ -141,25 +253,10 @@ def parse_fuel_csv(content: str, *, existing: bool = False) -> list[FuelReading]
     if not rows:
         raise CsvTransferError("fuel_csv_empty", "")
 
-    rows.sort(
-        key=lambda item: (
-            item["timestamp"],
-            item["value"] is None,
-            item["value"],
-            not item["initial"],
-        )
-    )
-    previous_day = None
-    minute = 0
-    for item in rows:
-        day = item["timestamp"]
-        minute = minute + 1 if day == previous_day else 0
-        if minute >= 12 * 60:
-            raise CsvTransferError("fuel_csv_invalid", day.strftime("%d.%m.%Y"))
-        item["timestamp"] = day + timedelta(minutes=minute)
-        previous_day = day
     try:
-        readings = FuelMeter.parse_readings(rows, require_distance=not existing)
+        readings = FuelMeter.parse_readings(
+            rows, require_distance=not existing, assign_csv_times=True
+        )
     except (ValueError, OverflowError) as err:
         raise CsvTransferError("fuel_csv_readings", "") from err
     if history_too_long(readings):
@@ -170,7 +267,7 @@ def parse_fuel_csv(content: str, *, existing: bool = False) -> list[FuelReading]
 def read_uploaded_fuel_csv(
     hass: HomeAssistant, file_id: str, *, existing: bool = False
 ) -> list[dict[str, Any]]:
-    """Read and release the temporary upload on the executor, retaining only receipt fields."""
+    """Read and release the upload, retaining receipt fields and explicit-time markers."""
     try:
         with process_uploaded_file(hass, file_id) as path, path.open("rb") as file:
             content = decode_csv(file.read(MAX_CSV_BYTES + 1))

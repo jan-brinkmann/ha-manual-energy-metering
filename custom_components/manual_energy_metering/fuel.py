@@ -7,7 +7,7 @@ import math
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from operator import attrgetter
@@ -47,6 +47,7 @@ class FuelReading(Reading[float | None]):
     fuel_type: str | None
     trip_distance: float | None = None
     recorded_full_tank: bool | None = None
+    time_from_csv: bool = field(default=False, compare=False, repr=False)
     distance: float | None = None
     consumption: float | None = None
     cost_per_100km: float | None = None
@@ -83,6 +84,8 @@ class FuelReading(Reading[float | None]):
             data["initial"] = True
         elif derived or self.recorded_full_tank is not None:
             data["full_tank"] = self.full_tank
+        if self.time_from_csv and not derived:
+            data["time_from_csv"] = True
         if derived:
             data.update(
                 distance=self.distance,
@@ -151,15 +154,28 @@ def _match_receipt(
     for stored in matches:
         if stored.timestamp == incoming.timestamp:
             return stored
+    if incoming.time_from_csv:
+        minute = incoming.timestamp.replace(second=0, microsecond=0)
+        same_minute = [
+            row
+            for row in matches
+            if row.timestamp.replace(second=0, microsecond=0) == minute
+        ]
+        if len(same_minute) == 1:
+            return same_minute[0]
     raise ReadingError("fuel_csv_ambiguous", "Ambiguous refueling on the import date")
 
 
 def _import_timestamp(
     incoming: FuelReading, day_readings: list[FuelReading]
 ) -> datetime:
-    """Place a new purchase on its local date without moving existing timestamps."""
+    """Keep explicit CSV times and place date-only purchases around saved odometers."""
     point = incoming.timestamp
     occupied = {item.timestamp for item in day_readings}
+    if incoming.time_from_csv:
+        if point in occupied:
+            raise ReadingError("fuel_csv_ambiguous", "The refueling time is occupied")
+        return point
     earlier = later = None
     if incoming.value is not None:
         for item in day_readings:
@@ -187,6 +203,55 @@ def _import_timestamp(
     return point
 
 
+def _assign_csv_times(readings: list[FuelReading]) -> list[FuelReading]:
+    """Reserve explicit local times before assigning missing times in odometer order."""
+    zone = dt_util.get_default_time_zone()
+    days: dict[date, list[FuelReading]] = defaultdict(list)
+    for reading in readings:
+        days[reading.timestamp.astimezone(zone).date()].append(reading)
+
+    assigned = []
+    for day in days.values():
+        day.sort(key=lambda row: (row.value is None, row.value, row.liters is not None))
+        placed = []
+        occupied: set[datetime] = set()
+        for row in day:
+            if not row.time_from_csv:
+                continue
+            point = row.timestamp
+            # Distinct purchases may share a minute in the exported format.
+            while point in occupied:
+                point += timedelta(seconds=1)
+            if point.minute != row.timestamp.minute:
+                raise ReadingError("invalid_import", "Too many purchases in one minute")
+            occupied.add(point)
+            insort(placed, replace(row, timestamp=point), key=attrgetter("timestamp"))
+        # Reserve enough minutes for a run of untimed purchases before an explicit time.
+        upper = None
+        for index in range(len(day) - 1, -1, -1):
+            row = day[index]
+            if row.time_from_csv:
+                upper = row.timestamp
+            elif upper is not None and row.value is not None:
+                upper -= timedelta(minutes=1)
+                if upper < row.timestamp:
+                    if (
+                        upper.astimezone(zone).date()
+                        != row.timestamp.astimezone(zone).date()
+                    ):
+                        raise ReadingError(
+                            "invalid_import", "No free time on the import date"
+                        )
+                    day[index] = replace(row, timestamp=upper)
+        for row in day:
+            if row.time_from_csv:
+                continue
+            point = _import_timestamp(row, placed)
+            insort(placed, replace(row, timestamp=point), key=attrgetter("timestamp"))
+        assigned.extend(placed)
+    return assigned
+
+
 class FuelMeter(BaseMeter[FuelReading]):
     """Keep one vehicle's receipts and independent numeric interpolation curves."""
 
@@ -206,6 +271,7 @@ class FuelMeter(BaseMeter[FuelReading]):
         fuel_type = fields.get("fuel_type")
         trip = fields.get("trip_distance")
         full_tank = fields.get("full_tank")
+        time_from_csv = fields.get("time_from_csv") is True
         if (
             fields.get("initial") is True
             and odometer is not None
@@ -215,7 +281,9 @@ class FuelMeter(BaseMeter[FuelReading]):
             and trip is None
             and (fuel_type is None or isinstance(fuel_type, str))
         ):
-            return FuelReading(point, odometer, None, None, fuel_type)
+            return FuelReading(
+                point, odometer, None, None, fuel_type, time_from_csv=time_from_csv
+            )
         try:
             liters = cls._normalize_value(fields.get("liters"))
             amount = (
@@ -254,6 +322,7 @@ class FuelMeter(BaseMeter[FuelReading]):
             fuel_type.strip() if fuel_type else None,
             trip_distance=distance,
             recorded_full_tank=full_tank,
+            time_from_csv=time_from_csv,
         )
 
     def _make_replacement(
@@ -404,13 +473,19 @@ class FuelMeter(BaseMeter[FuelReading]):
 
     @classmethod
     def parse_readings(
-        cls, items: list[dict[str, Any]], *, require_distance: bool = False
+        cls,
+        items: list[dict[str, Any]],
+        *,
+        require_distance: bool = False,
+        assign_csv_times: bool = False,
     ) -> list[FuelReading]:
-        """Restore saved receipts or validate a new history with all trips resolvable."""
+        """Validate saved receipts or assign missing CSV times before deriving trips."""
         readings = [
             cls._make_reading(item.get("value"), item["timestamp"], item)
             for item in items
         ]
+        if assign_csv_times:
+            readings = _assign_csv_times(readings)
         return cls._derive_readings(
             validate_readings(readings),
             require_distance={item.timestamp for item in readings}
@@ -467,7 +542,8 @@ class FuelMeter(BaseMeter[FuelReading]):
                     updated += 1
                 continue
             point = _import_timestamp(item, day_readings)
-            merged[point] = replace(item, timestamp=point)
+            # The time source only matters during this import.
+            merged[point] = replace(item, timestamp=point, time_from_csv=False)
             insort(day_readings, merged[point], key=attrgetter("timestamp"))
             added.add(point)
             reserved.add(point)
@@ -484,7 +560,7 @@ class FuelMeter(BaseMeter[FuelReading]):
     async def async_import_readings(
         self, items: list[dict[str, Any]]
     ) -> dict[str, int]:
-        """Merge a date-only export under the write lock and report added and enriched rows."""
+        """Merge a vehicle export under the write lock and report added and enriched rows."""
         async with self._lock:
             readings, counts = await self.hass.async_add_executor_job(
                 self._merge_readings, items

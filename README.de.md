@@ -263,7 +263,20 @@ auf `false`. Der Standardwert ist `true`. Ein erneuter Eintrag zum gleichen Zeit
 ersetzt den bisherigen Tankvorgang. Mit `manual_energy_metering.delete_reading`
 kannst du ihn anhand des gespeicherten Zeitpunkts löschen.
 
-### Tankvorgänge aus einer CSV-Datei importieren
+### Tankvorgänge als CSV exportieren und importieren
+
+Wähle in der Fahrzeugübersicht **CSV exportieren**, um alle Tankvorgänge
+herunterzuladen. Die Datei enthält alle 22 Spalten des Fahrzeugformats.
+Ungenutzte Spalten wie `Reifen`, `Tankstelle` und `Verbrauch` bleiben leer.
+Die Integration berechnet den Verbrauch beim Import neu.
+
+Der Export schreibt das lokale Datum in `Datum` und die Uhrzeit in `Bemerkung`.
+Die Felder `Währung` und `Bemerkung` stehen in Anführungszeichen. Der Import
+erkennt `18:47 Uhr` und `18:47` auch in Freitext wie `Auf der Rückfahrt um 18:47 Uhr getankt`.
+Bei mehreren unterschiedlichen Uhrzeiten in einer Bemerkung meldet der Import
+die betroffene Zeile. Bei einem neuen Eintrag setzt die Integration
+die Sekunden auf null. Bei mehreren Einträgen in derselben Minute vergibt
+sie unterschiedliche Sekunden. Bereits gespeicherte Uhrzeiten bleiben erhalten.
 
 Wähle beim Anlegen des Fahrzeugs **Tankvorgänge importieren**. Für ein bestehendes
 Fahrzeug öffne unter **Einstellungen → Geräte & Dienste** die Integration und
@@ -275,9 +288,9 @@ dem letzten Eintrag des Fahrzeugs dürfen höchstens 100 Jahre liegen.
 Der Import berücksichtigt dabei auch die bereits gespeicherten Einträge.
 
 ```csv
-Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff
-23.02.2010;1500;500;40,00;68,40;EUR;1;7
-03.02.2010;1000;;;;EUR;3;7
+Datum;Km-Stand;Teil-Km;Spritmenge;Kosten;Währung;Tankart;Kraftstoff;Bemerkung
+23.02.2010;1500;500;40,00;68,40;"EUR";1;7;"18:47 Uhr"
+03.02.2010;1000;;;;"";3;7;"08:15 Uhr"
 ```
 
 Die CSV benötigt `Datum` im Format `TT.MM.JJJJ`, `Spritmenge` und mindestens
@@ -291,7 +304,8 @@ Die Spalte `Tankart` kennzeichnet Vollbetankungen mit `1` und Teilbetankungen
 mit `2`. Fehlt die Angabe, gilt der Tankvorgang als Vollbetankung. Eine
 Erstbetankung (`3`) ohne Menge und Kosten dient als Anfangskilometerstand.
 Ungültige Einträge (`0`) überspringt der Import. Die Kraftstoffnummern
-`7` und `20` stehen beispielsweise für Super und E10.
+`7` und `20` stehen beispielsweise für Super und E10. Für eigene
+Kraftstoffarten enthält die Spalte `Kraftstoff` den eingegebenen Namen.
 
 Der Import gleicht jede Zeile mit einem bereits gespeicherten Tankvorgang ab.
 Er vergleicht das lokale Datum, die Literzahl und den Kilometerstand. Fehlt
@@ -304,10 +318,10 @@ Einträge nachtragen, bei denen sie noch nicht gespeichert wurde.
 Das Ergebnis zeigt, wie viele Einträge hinzugefügt, ergänzt oder unverändert
 übernommen wurden.
 
-Neue Einträge erhalten ab 12:00 Uhr in der Home-Assistant-Zeitzone im
-Minutenabstand eine Uhrzeit. Der Import berücksichtigt dabei die Reihenfolge
-der Kilometerstände. Bei einem Fehler kannst du die Datei korrigieren und
-erneut hochladen.
+Der Import verwendet die Home-Assistant-Zeitzone. Fehlt in der Bemerkung
+eine Uhrzeit, vergibt er Uhrzeiten ab 12:00 Uhr im Minutenabstand und
+berücksichtigt die Reihenfolge der Kilometerstände. Bei einem Fehler kannst
+du die Datei korrigieren und erneut hochladen.
 
 ### Gasvolumen und Energie umrechnen
 

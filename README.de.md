@@ -152,6 +152,15 @@ Einheit werden alle Zählerstände der primären Entität erfasst. Unter
 anwählen oder abwählen. Jede ausgewählte Einheit erhält einen eigenen Sensor
 und eine Spalte mit den umgerechneten Zählerständen.
 
+Um einen Zähler zu finalisieren, öffne beim Zähler **Neu konfigurieren**,
+aktiviere **Zähler finalisieren** und speichere die Einstellung. Die
+Verwaltungsseite und die Dashboard-Karte blenden die Eingabeformulare aus.
+Die Finalisierung sperrt das Hinzufügen, Bearbeiten und Löschen von
+Zählerständen auch für Automatisierungen. Du kannst weiterhin die Historie
+einsehen, CSV-Dateien exportieren und sekundäre Entitäten abwählen.
+Schalte **Zähler finalisieren** wieder aus und speichere, um Zählerstände
+zu ändern oder neue sekundäre Entitäten hinzuzufügen.
+
 Über **CSV exportieren** kannst du dort alle erfassten Zählerstände
 herunterladen. Wähle beim Hinzufügen eines weiteren Zählers **Exportierte
 CSV-Datei importieren**. Du kannst den vorgeschlagenen Zählernamen beim Import

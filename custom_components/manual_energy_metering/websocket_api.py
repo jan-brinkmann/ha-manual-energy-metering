@@ -22,6 +22,7 @@ from .const import (
     ATTR_TIMESTAMP,
     ATTR_VALUE,
     CONF_CONFIG_ENTRY_ID,
+    CONF_FINALIZED,
     CONF_METER_TYPE,
     CONF_UNIT,
     DOMAIN,
@@ -144,7 +145,7 @@ def _export_statistics_history_url(item: dict[str, Any]) -> str | None:
 def _meter_payload(
     meter: ManualEnergyMetering, requested_page: int | None = None
 ) -> dict[str, Any]:
-    """Serialize a reading page, secondary registers, and available history links."""
+    """Serialize the meter status, reading page, secondary registers, and history links."""
     all_readings = meter.readings
     first_timestamp = all_readings[0].timestamp if all_readings else None
     last_timestamp = all_readings[-1].timestamp if all_readings else None
@@ -169,6 +170,7 @@ def _meter_payload(
     return {
         "name": meter.name,
         CONF_METER_TYPE: meter.meter_type,
+        CONF_FINALIZED: meter.finalized,
         ATTR_STATISTIC_ID: meter.statistic_id,
         "energy_statistic_id": energy_statistic_id,
         "statistics_history_url": _statistics_history_url(
@@ -503,7 +505,7 @@ async def websocket_add_reading(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Add a new reading or correct one with the same timestamp."""
+    """Add or correct a reading by timestamp on an active meter."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
     try:
@@ -533,7 +535,7 @@ async def websocket_update_reading(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Atomically update the timestamp and value of one reading."""
+    """Atomically update a reading's timestamp and value on an active meter."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
     try:
@@ -563,7 +565,7 @@ async def websocket_delete_reading(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Delete one reading at its exact timestamp."""
+    """Delete one reading at its exact timestamp on an active meter."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
     try:
@@ -590,7 +592,7 @@ async def websocket_card_add_reading(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Add a primary meter reading from an authorized dashboard card."""
+    """Add a reading to an active primary meter from an authorized dashboard card."""
     if (meter := _meter_for_entity(hass, connection, msg)) is None:
         return
     try:

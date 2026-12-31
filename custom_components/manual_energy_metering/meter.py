@@ -31,6 +31,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_FINALIZED,
     CONF_METER_ID,
     CONF_METER_TYPE,
     CONF_UNIT,
@@ -180,6 +181,18 @@ class ManualEnergyMetering:
         self.async_update_secondary_sensor: (
             Callable[[str, bool], Awaitable[None]] | None
         ) = None
+
+    @property
+    def finalized(self) -> bool:
+        """Read the current entry setting, including changes pending a reload."""
+        return self.entry.data.get(CONF_FINALIZED, False)
+
+    def _require_active(self) -> None:
+        """Raise ReadingError before changing readings or adding a secondary unit."""
+        if self.finalized:
+            raise ReadingError(
+                "meter_finalized", "This meter has been finalized."
+            )
 
     @property
     def statistic_id(self) -> str:
@@ -450,12 +463,14 @@ class ManualEnergyMetering:
         await self.async_set_secondary_unit(unit, enabled)
 
     async def async_set_secondary_unit(self, unit: str, enabled: bool) -> None:
-        """Persist a unit selection and add or remove its statistic and sensor."""
+        """Add or remove a secondary unit, rejecting additions after finalization."""
         if unit not in self.available_secondary_units:
             raise ReadingError(
                 "invalid_secondary_unit", "Invalid secondary meter unit."
             )
         async with self._lock:
+            if enabled:
+                self._require_active()
             if self._secondary_statistics.get(unit, False) == enabled:
                 if self.async_update_secondary_sensor is not None:
                     await self.async_update_secondary_sensor(unit, enabled)
@@ -739,13 +754,14 @@ class ManualEnergyMetering:
         )
 
     async def async_add_reading(self, value: Any, timestamp: Any) -> Reading:
-        """Validate, persist, and publish a reading."""
+        """Validate and publish a reading, raising ReadingError for finalized meters."""
         reading = Reading(
             timestamp=self._normalize_timestamp(timestamp),
             value=self._normalize_value(value),
         )
 
         async with self._lock:
+            self._require_active()
             try:
                 updated = upsert_reading(self._readings, reading)
             except ValueError as err:
@@ -759,7 +775,7 @@ class ManualEnergyMetering:
         items: list[dict[str, Any]],
         statistics_import: dict[str, Any] | None = None,
     ) -> None:
-        """Persist a complete, validated set of readings for a new meter."""
+        """Initialize an empty, active meter with a validated set of readings."""
         imported = [
             Reading(
                 timestamp=self._normalize_timestamp(item.get("timestamp")),
@@ -773,6 +789,7 @@ class ManualEnergyMetering:
             raise ReadingError("invalid_import", str(err)) from err
 
         async with self._lock:
+            self._require_active()
             if self._readings:
                 raise ReadingError(
                     "invalid_import",
@@ -809,7 +826,7 @@ class ManualEnergyMetering:
     async def async_update_reading(
         self, original_timestamp: Any, value: Any, timestamp: Any
     ) -> Reading:
-        """Atomically update one existing reading."""
+        """Atomically update one reading on an active meter."""
         original = self._normalize_timestamp(original_timestamp)
         reading = Reading(
             timestamp=self._normalize_timestamp(timestamp),
@@ -817,6 +834,7 @@ class ManualEnergyMetering:
         )
 
         async with self._lock:
+            self._require_active()
             try:
                 updated, _ = replace_reading(
                     self._readings, original, reading
@@ -837,10 +855,11 @@ class ManualEnergyMetering:
         return reading
 
     async def async_delete_reading(self, timestamp: Any) -> Reading:
-        """Delete one reading at an exact timestamp."""
+        """Delete one reading at an exact timestamp on an active meter."""
         normalized_timestamp = self._normalize_timestamp(timestamp)
 
         async with self._lock:
+            self._require_active()
             try:
                 updated, deleted = remove_reading(
                     self._readings, normalized_timestamp

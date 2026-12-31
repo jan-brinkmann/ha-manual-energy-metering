@@ -1,6 +1,6 @@
 add_reading:
   name: Add meter reading
-  description: Add or correct a timestamped reading for a configured manual meter.
+  description: Add or correct a timestamped reading for a meter that has not been finalized.
   fields:
     config_entry_id:
       name: Meter
@@ -27,7 +27,7 @@ add_reading:
 
 delete_reading:
   name: Delete meter reading
-  description: Delete a reading and update only affected interpolated statistics.
+  description: Delete a reading from an active meter and update the affected statistics.
   fields:
     config_entry_id:
       name: Meter

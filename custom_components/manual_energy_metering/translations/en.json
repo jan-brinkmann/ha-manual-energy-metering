@@ -70,10 +70,12 @@
           "vision_prompt": "Prompt",
           "vision_compress_image": "Compress image before recognition",
           "clear_vision_api_token": "Remove stored API token",
+          "finalized": "Finalize meter",
           "gas_calorific_value": "Calorific value",
           "gas_correction_factor": "Volume correction factor"
         },
         "data_description": {
+          "finalized": "Block adding, editing, and deleting readings and adding secondary entities. Turn this off to lift these restrictions.",
           "vision_compress_image": "Enabled: converts the photo to JPEG, limits its longest edge to 1600 pixels and its output size to 2 MiB, and removes embedded metadata. Disabled: sends an original JPEG, PNG, or WebP file unchanged up to 20 MiB, including embedded metadata. Enabled by default.",
           "gas_calorific_value": "Use the calorific value from the gas bill for conversions between volume and energy.",
           "gas_correction_factor": "Use the volume correction factor from the gas bill for the relevant period."
@@ -96,6 +98,9 @@
     },
     "entry_not_loaded": {
       "message": "The selected Manual Energy Metering entry is not loaded."
+    },
+    "meter_finalized": {
+      "message": "This meter has been finalized."
     },
     "invalid_timestamp": {
       "message": "Enter a valid date and time."

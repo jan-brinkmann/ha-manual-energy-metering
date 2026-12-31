@@ -116,6 +116,7 @@ const TRANSLATIONS = {
       entity_not_found: "The selected meter entity does not exist.",
       entry_not_found: "The selected meter does not exist.",
       entry_not_loaded: "The selected meter is not loaded.",
+      meter_finalized: "This meter has been finalized.",
       invalid_timestamp: "Enter a valid reading date and time.",
       invalid_value: "Enter a valid non-negative meter reading.",
       non_monotonic:
@@ -210,6 +211,7 @@ const TRANSLATIONS = {
       entity_not_found: "Die ausgewählte Zählerentität existiert nicht.",
       entry_not_found: "Der ausgewählte Zähler existiert nicht.",
       entry_not_loaded: "Der ausgewählte Zähler ist nicht geladen.",
+      meter_finalized: "Dieser Zähler ist finalisiert.",
       invalid_timestamp: "Trage ein gültiges Ablesedatum mit Uhrzeit ein.",
       invalid_value: "Trage einen gültigen nicht negativen Zählerstand ein.",
       non_monotonic:
@@ -531,6 +533,9 @@ class ManualEnergyMeteringCard extends HTMLElement {
    * @returns {number} Suggested card height in Lovelace rows.
    */
   getCardSize() {
+    if (this._stateData().finalized) {
+      return 3;
+    }
     if (!this._config?.show_photo_buttons) {
       return 7;
     }
@@ -728,6 +733,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
         entityId ||
         this._t.fallbackName,
       meterType: attributes.meter_type,
+      finalized: Boolean(attributes.finalized),
       visionConfigured: Boolean(attributes.vision_configured),
       compressImage: attributes.vision_compress_image !== false,
       unit:
@@ -746,7 +752,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
     };
   }
 
-  /** Render the reading form or close the camera before showing the card status. */
+  /** Show the summary and history link, with entry controls only for active meters. */
   _render() {
     if (!this._config) {
       return;
@@ -771,14 +777,21 @@ class ManualEnergyMeteringCard extends HTMLElement {
       `;
       return;
     }
+    if (data.finalized && (this._cameraOpen || this._cameraStarting)) {
+      this._closeCamera(false);
+    }
     const showName = this._config.show_name;
     const showLastReading = this._config.show_last_reading;
     const showLastReadingTimestamp =
       this._config.show_last_reading_timestamp;
-    const showPhotoButtons = this._config.show_photo_buttons;
+    const showPhotoButtons = this._config.show_photo_buttons && !data.finalized;
     const available = Boolean(
       data.state && data.state.state !== "unavailable"
     );
+    const status = data.finalized
+      ? t.errors.meter_finalized
+      : this._message?.text ||
+        (!hasEntity ? t.selectEntity : !available ? t.unavailable : "");
     const unit = data.unit ? ` (${data.unit})` : "";
     const photoContent = showPhotoButtons
       ? `${this._renderPhotoControls(
@@ -805,6 +818,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
             showLastReadingTimestamp
           )}
           ${photoContent}
+          ${data.finalized ? this._renderHistoryLink() : `
           <form id="reading-form">
             <label>
               <span>${this._escape(t.readingDate)}</span>
@@ -852,12 +866,10 @@ class ManualEnergyMeteringCard extends HTMLElement {
               ${this._renderHistoryLink()}
             </div>
           </form>
+          `}
           <div class="message ${this._escapeAttribute(
-            this._message?.type || ""
-          )}" role="status" aria-live="polite">${this._escape(
-            this._message?.text ||
-              (!hasEntity ? t.selectEntity : !available ? t.unavailable : "")
-          )}</div>
+            data.finalized ? "" : this._message?.type || ""
+          )}" role="status" aria-live="polite">${this._escape(status)}</div>
         </div>
       </ha-card>
     `;

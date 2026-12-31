@@ -147,6 +147,13 @@ primary entity's unit and the unit for entering readings. Under **Secondary
 entities**, select or deselect other units of the meter type. Each selected
 unit has its own sensor and a column of converted readings.
 
+To finalize a meter, open **Reconfigure** for that meter, turn on **Finalize
+meter**, and save. The management page and dashboard card hide the reading
+forms. Finalization blocks adding, editing, and deleting readings, including
+through automations. You can still view the history, export CSV files, and
+deselect secondary entities. Turn off **Finalize meter** and save to change
+readings or add secondary entities again.
+
 Use **Export CSV** on this page to download all recorded meter readings. When
 adding another meter, choose **Import an exported CSV file**. You can replace
 the suggested meter name during import.

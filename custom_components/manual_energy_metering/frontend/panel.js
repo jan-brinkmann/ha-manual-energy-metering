@@ -115,6 +115,7 @@ const TRANSLATIONS = {
     errors: {
       entry_not_found: "The selected meter does not exist.",
       entry_not_loaded: "The selected meter is not loaded.",
+      meter_finalized: "This meter has been finalized.",
       not_gas_meter: "This option is only available for gas meters.",
       invalid_secondary_unit: "Choose a different unit supported by this meter.",
       secondary_statistics_conversion_failed:
@@ -255,6 +256,7 @@ const TRANSLATIONS = {
     errors: {
       entry_not_found: "Der ausgewählte Zähler existiert nicht.",
       entry_not_loaded: "Der ausgewählte Zähler ist nicht geladen.",
+      meter_finalized: "Dieser Zähler ist finalisiert.",
       not_gas_meter: "Diese Option ist nur für Gaszähler verfügbar.",
       invalid_secondary_unit: "Wähle eine andere Einheit, die dieser Zähler unterstützt.",
       secondary_statistics_conversion_failed:
@@ -497,6 +499,10 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         return;
       }
       this._data = data;
+      if (data.finalized) {
+        this._editingTimestamp = undefined;
+        this._formValue = "";
+      }
       if (!data.available_units?.includes(this._readingsExportUnit)) {
         this._readingsExportUnit = data.unit;
       }
@@ -543,13 +549,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     }
     const t = this._t;
     const title = this._data?.name || t.fallbackTitle;
+    const description = this._data?.finalized ? t.errors.meter_finalized : t.description;
     const unit = this._data?.unit ? ` (${this._data.unit})` : "";
     const exportUnits = this._data?.available_units || [];
     const readings = this._data?.readings || [];
     const loading = this._entryId && !this._data;
-    const showForm = Boolean(
-      this._editingTimestamp || this._data?.is_latest_page
-    );
+    const showForm =
+      !this._data?.finalized && (this._editingTimestamp || this._data?.is_latest_page);
 
     this.shadowRoot.innerHTML = `
       <style>${this._styles()}</style>
@@ -567,7 +573,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
             <h1>
               <span>${this._escape(title)}</span>${this._renderMeterTypeIcon()}
             </h1>
-            <p>${this._escape(t.description)}</p>
+            <p>${this._escape(description)}</p>
             ${this._renderStatisticReferences()}
           </div>
         </header>
@@ -1997,7 +2003,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render the current reading page in the primary and selected secondary units.
+   * Render the reading page with editing controls only for active meters.
    *
    * @param {object[]} readings Reading payloads.
    * @returns {string} Responsive table HTML.
@@ -2006,8 +2012,15 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     const t = this._t;
     const secondaryUnits = Object.keys(this._data.secondary_statistics || {});
     const primaryLabel = `${t.value} (${this._data.unit})`;
+    const classes = ["readings-table"];
+    if (secondaryUnits.length) {
+      classes.push("with-converted-values");
+    }
+    if (!this._data.finalized) {
+      classes.push("with-actions");
+    }
     return `
-      <div class="readings-table${secondaryUnits.length ? " with-converted-values" : ""}"
+      <div class="${classes.join(" ")}"
         style="--secondary-column-count: ${secondaryUnits.length}" role="table">
         <div class="table-header" role="row">
           <div role="columnheader">${this._escape(t.dateTime)}</div>
@@ -2017,9 +2030,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
               t.convertedValue.replace("{unit}", unit)
             )}</div>`
           ).join("")}
-          <div role="columnheader" class="actions-heading">${this._escape(
-            t.actions
-          )}</div>
+          ${this._data.finalized ? "" : `
+            <div role="columnheader" class="actions-heading">${this._escape(t.actions)}</div>
+          `}
         </div>
         ${readings
           .map(
@@ -2036,7 +2049,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
                     data-label="${this._escapeAttribute(t.convertedValue.replace("{unit}", unit))}"
                   >${this._escape(this._formatConvertedReading(reading.converted_values?.[unit], unit))}</div>`
                 ).join("")}
-                <div class="row-actions" role="cell">
+                ${this._data.finalized ? "" : `<div class="row-actions" role="cell">
                   <button
                     class="action-button edit"
                     type="button"
@@ -2059,7 +2072,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
                     ${this._icon("delete")}
                     <span>${this._escape(t.delete)}</span>
                   </button>
-                </div>
+                </div>`}
               </div>
             `
           )
@@ -2291,7 +2304,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     });
   }
 
-  /** Leave edit mode and restore an empty new-reading form. */
+  /** Leave edit mode and clear the reading form. */
   _cancelEdit() {
     this._editingTimestamp = undefined;
     this._formTimestamp = this._currentTimestamp();
@@ -2544,7 +2557,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render statistics, available history links, and the secondary unit selection.
+   * Render history links and limit finalized meters to their selected units.
    *
    * @returns {string} Reference HTML or an empty string.
    */
@@ -2561,7 +2574,8 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     const statistics = this._data.secondary_energy_statistics
       || this._data.secondary_statistics || {};
     const units = (this._data.available_units || []).filter(
-      (unit) => unit !== this._data.unit
+      (unit) =>
+        unit !== this._data.unit && (!this._data.finalized || statistics[unit])
     );
     const open = this.shadowRoot.querySelector(".secondary-entities")?.open
       ?? Boolean(Object.keys(statistics).length);
@@ -3029,20 +3043,25 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         font-weight: 800;
       }
       .readings-table {
-        --reading-columns: minmax(230px, 1.2fr) minmax(170px, 0.8fr) minmax(230px, auto);
+        --reading-columns: minmax(230px, 1.2fr) minmax(170px, 0.8fr);
         border-top: 1px solid var(--divider-color);
       }
+      .readings-table.with-actions {
+        --actions-width: 230px;
+        --actions-column: minmax(var(--actions-width), auto);
+      }
       .readings-table.with-converted-values {
-        --reading-columns: minmax(170px, 1.2fr) repeat(calc(1 + var(--secondary-column-count)), minmax(125px, 1fr)) 230px;
+        --reading-columns: minmax(170px, 1.2fr) repeat(calc(1 + var(--secondary-column-count)), minmax(125px, 1fr));
         overflow-x: auto;
         overflow-wrap: anywhere;
       }
+      .with-converted-values.with-actions { --actions-column: var(--actions-width); }
       .with-converted-values > [role="row"] {
-        min-width: calc(610px + var(--secondary-column-count) * 143px);
+        min-width: calc(380px + var(--secondary-column-count) * 143px + var(--actions-width, 0px));
       }
       .table-header, .reading-row {
         display: grid;
-        grid-template-columns: var(--reading-columns);
+        grid-template-columns: var(--reading-columns) var(--actions-column,);
         align-items: center;
         column-gap: 18px;
         padding: 14px 24px;

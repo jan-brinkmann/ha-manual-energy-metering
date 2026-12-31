@@ -127,6 +127,27 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.reload_entry.assert_called_once_with(self.entry.entry_id)
         self.assertEqual(_form_value(await self._open_form(), "vision_api_url"), "")
 
+    async def test_finalization_can_be_reversed(self) -> None:
+        """Reopen the form after each change and check the stored switch state."""
+        form = await self._open_form()
+        self.assertIs(_form_value(form, "finalized"), False)
+        for finalized in (True, False):
+            result = await self.entries.flow.async_configure(
+                form["flow_id"],
+                {
+                    "finalized": finalized,
+                    "vision_api_url": self.entry.data["vision_api_url"],
+                    "vision_model": self.entry.data["vision_model"],
+                    "vision_prompt": self.entry.data["vision_prompt"],
+                    "vision_compress_image": False,
+                },
+            )
+            self.assertEqual(result["reason"], "reconfigure_successful")
+            self.assertIs(self.entry.data["finalized"], finalized)
+            form = await self._open_form()
+            self.assertIs(_form_value(form, "finalized"), finalized)
+        self.assertEqual(self.reload_entry.call_count, 2)
+
     async def test_gas_reconfiguration_is_independent_of_secondary_range(self) -> None:
         """Allow valid gas factors even when a selected statistic would overflow."""
         self.entries.async_update_entry(

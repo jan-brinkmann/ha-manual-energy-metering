@@ -70,10 +70,12 @@
           "vision_prompt": "Prompt",
           "vision_compress_image": "Bild vor der Erkennung komprimieren",
           "clear_vision_api_token": "Gespeichertes API-Token entfernen",
+          "finalized": "Zähler finalisieren",
           "gas_calorific_value": "Brennwert",
           "gas_correction_factor": "Zustandszahl"
         },
         "data_description": {
+          "finalized": "Sperrt das Hinzufügen, Bearbeiten und Löschen von Zählerständen sowie das Hinzufügen sekundärer Entitäten. Schalte die Option aus, um die Sperre aufzuheben.",
           "vision_compress_image": "Aktiviert: Konvertiert das Foto in JPEG, begrenzt die längste Kante auf 1600 Pixel und die Ausgabegröße auf 2 MiB und entfernt eingebettete Metadaten. Deaktiviert: Sendet eine JPEG-, PNG- oder WebP-Originaldatei bis 20 MiB unverändert einschließlich eingebetteter Metadaten. Standardmäßig aktiviert.",
           "gas_calorific_value": "Verwende den Brennwert aus der Gasrechnung für die Umrechnung zwischen Volumen und Energie.",
           "gas_correction_factor": "Verwende die Zustandszahl aus der Gasrechnung für den betreffenden Zeitraum."
@@ -96,6 +98,9 @@
     },
     "entry_not_loaded": {
       "message": "Der ausgewählte manuelle Zähler ist nicht geladen."
+    },
+    "meter_finalized": {
+      "message": "Dieser Zähler ist finalisiert."
     },
     "invalid_timestamp": {
       "message": "Gib ein gültiges Datum mit Uhrzeit ein."

@@ -436,6 +436,46 @@ class ConvertedGasStatisticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_meter_payload(reloaded)["secondary_statistics"], {"MWh": ids["MWh"]})
         self.assertEqual(reloaded.latest_reading.value, 12)
 
+    async def test_finalized_meter_blocks_reading_changes_until_reopened(self) -> None:
+        """Protect readings and prevent new secondary units until reactivation."""
+        meter = self._meter("m³")
+        await meter.async_add_reading(10, self.start)
+        await meter.async_set_secondary_unit("L", True)
+        self.list_statistics.return_value = []
+        meter = self._meter("m³", finalized=True)
+        await meter.async_load()
+        payload = _meter_payload(meter)
+        self.assertIs(payload["finalized"], True)
+        self.assertEqual(meter.secondary_units, ("L",))
+        sensor = ManualEnergyMeteringSensor(meter)
+        self.assertIs(sensor.extra_state_attributes["finalized"], True)
+
+        end = self.start + timedelta(hours=1)
+        for operation, args in (
+            (meter.async_add_reading, (11, end)),
+            (meter.async_update_reading, (self.start, 9, self.start)),
+            (meter.async_delete_reading, (self.start,)),
+            (meter.async_set_secondary_unit, ("kWh", True)),
+            (meter.async_set_converted_statistics, (True,)),
+        ):
+            with self.assertRaises(ReadingError) as raised:
+                await operation(*args)
+            self.assertEqual(raised.exception.translation_key, "meter_finalized")
+        self.assertEqual(_meter_payload(meter), payload)
+
+        await meter.async_set_secondary_unit("L", False)
+        meter = self._meter("m³", finalized=False)
+        await meter.async_load()
+        self.assertIs(_meter_payload(meter)["finalized"], False)
+        self.assertEqual(meter.latest_reading.value, 10)
+        self.assertEqual(meter.secondary_units, ())
+        await meter.async_update_reading(self.start, 9, self.start)
+        await meter.async_add_reading(11, end)
+        await meter.async_delete_reading(end)
+        self.assertEqual(meter.latest_reading.value, 9)
+        await meter.async_set_converted_statistics(True)
+        self.assertEqual(meter.secondary_units, ("kWh",))
+
     async def test_reject_primary_and_incompatible_secondary_units(self) -> None:
         """Keep the primary water unit fixed and reject incompatible units."""
         meter = self._meter("m³", meter_type="water")

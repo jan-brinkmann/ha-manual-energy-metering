@@ -145,7 +145,7 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.entry.runtime_data.readings, meter.readings)
 
     async def test_vehicle_csv_import(self) -> None:
-        """Retry an invalid upload, import a vehicle and reload its complete history."""
+        """Retry an invalid upload and preserve a corrected time during CSV enrichment."""
         uploads = self.hass.data["file_upload"] = FileUploadData(
             Path(self.enterContext(TemporaryDirectory())), {}
         )
@@ -236,8 +236,16 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
                 retry["flow_id"], {"name": "Car", "fuel_csv": partial}
             )
             self.assertEqual(result["reason"], "fuel_csv_imported")
-            self.assertIsNone(entry.runtime_data.latest_reading.amount)
+            receipt = entry.runtime_data.latest_reading
+            self.assertIsNone(receipt.amount)
             self.assertFalse(uploads.has_file(partial))
+            corrected_time = receipt.timestamp + timedelta(hours=6, minutes=47, seconds=23)
+            await entry.runtime_data.async_update_reading(
+                receipt.timestamp,
+                None,
+                corrected_time,
+                fields={"trip_distance": 300, "liters": 20},
+            )
             form = await self._open_form()
             ambiguous = upload("Datum;Km-Stand;Spritmenge;Kosten\n02.03.2025;1900;20;40\n")
             retry = await self.entries.flow.async_configure(
@@ -253,10 +261,14 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
                 result["description_placeholders"], {"added": "0", "updated": "1", "unchanged": "0"}
             )
             self.assertEqual(len(entry.runtime_data.readings), 4)
+            self.assertEqual(entry.runtime_data.latest_reading.timestamp, corrected_time)
             self.assertEqual(entry.runtime_data.latest_reading.amount, 30)
             self.assertEqual(entry.runtime_data.latest_reading.total_amount, 87.20)
             self.assertNotIn("fuel_csv", entry.data)
             self.reload_entry.assert_not_called()
+            await async_setup_entry(self.hass, entry)
+            self.assertEqual(entry.runtime_data.latest_reading.timestamp, corrected_time)
+            self.assertEqual(entry.runtime_data.latest_reading.amount, 30)
 
     async def test_cleared_address_stays_empty_on_reopen(self) -> None:
         """Persist the cleared address when the dialog omits the empty field."""

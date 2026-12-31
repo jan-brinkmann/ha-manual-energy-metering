@@ -46,6 +46,24 @@
       },
       "average_cost_per_100km": {
         "name": "Durchschnittliche Kosten pro 100 km"
+      },
+      "fleet_total_liters": {
+        "name": "Alle Fahrzeuge Gesamtmenge"
+      },
+      "fleet_total_amount": {
+        "name": "Alle Fahrzeuge Gesamtkosten"
+      },
+      "fleet_total_distance": {
+        "name": "Alle Fahrzeuge Gesamtstrecke"
+      },
+      "fleet_average_consumption": {
+        "name": "Alle Fahrzeuge Durchschnittsverbrauch"
+      },
+      "fleet_average_price_per_liter": {
+        "name": "Alle Fahrzeuge Durchschnittspreis"
+      },
+      "fleet_average_cost_per_100km": {
+        "name": "Alle Fahrzeuge Durchschnittskosten pro 100 km"
       }
     }
   },

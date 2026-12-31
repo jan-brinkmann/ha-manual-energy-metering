@@ -6,15 +6,15 @@ import logging
 import math
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from heapq import merge
+from itertools import repeat
 from operator import attrgetter
 from typing import Any, ClassVar
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
 from .interpolation import (
@@ -22,10 +22,18 @@ from .interpolation import (
     interpolate_ordered_value,
     validate_readings,
 )
-from .meter import BaseMeter, ReadingError
+from .meter import BaseMeter, ReadingError, ReadingHistory
 
 _LOGGER = logging.getLogger(__name__)
 FUEL_FIELDS = ("trip_distance", "liters", "amount", "fuel_type", "full_tank")
+FLEET_FIELDS = (
+    "total_liters",
+    "total_amount",
+    "total_distance",
+    "average_consumption",
+    "average_price_per_liter",
+    "average_cost_per_100km",
+)
 MAX_FUEL_HISTORY_YEARS = 100
 
 
@@ -100,6 +108,16 @@ class FuelReading(Reading[float | None]):
                 average_cost_per_100km=self.average_cost_per_100km,
             )
         return data
+
+
+@dataclass(slots=True)
+class _TankInterval:
+    """Track one vehicle's open interval and the purchases to backfill on closure."""
+
+    indexes: list[int] = field(default_factory=list)
+    liters: Decimal = Decimal(0)
+    distance: Decimal | None = Decimal(0)
+    amount: Decimal | None = Decimal(0)
 
 
 def history_too_long(points: Sequence[Reading[float | None] | FuelGap]) -> bool:
@@ -252,13 +270,44 @@ def _assign_csv_times(readings: list[FuelReading]) -> list[FuelReading]:
     return assigned
 
 
-class FuelMeter(BaseMeter[FuelReading]):
-    """Keep one vehicle's receipts and independent numeric interpolation curves."""
+class FuelHistory(ReadingHistory[FuelReading]):
+    """Provide numeric and categorical measurements for vehicle and fleet sensors."""
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, name: str) -> None:
-        """Track the active entity IDs for links to the vehicle's history."""
-        super().__init__(hass, entry, name)
+    def __init__(self, name: str) -> None:
+        """Track the active entity IDs for links to recorded measurements."""
+        super().__init__(name)
         self.entity_ids: dict[str, str] = {}
+
+    def series(self, field: str) -> tuple[Reading | FuelGap, ...]:
+        """Project one numeric field, retaining boundaries where it becomes unavailable."""
+        return tuple(
+            FuelGap(item.timestamp)
+            if (value := getattr(item, field)) is None
+            else Reading(item.timestamp, value)
+            for item in self._readings
+        )
+
+    def value_at(self, field: str, timestamp: datetime) -> float | str | None:
+        """Interpolate numeric values and hold the last fuel type until the next stop."""
+        index = bisect_right(self._readings, timestamp, key=attrgetter("timestamp"))
+        if not index:
+            return None
+        left = self._readings[index - 1]
+        value = getattr(left, field)
+        if field == "fuel_type" or index == len(self._readings) or value is None:
+            return value
+        right = self._readings[index]
+        next_value = getattr(right, field)
+        if next_value is None:
+            return value
+        return interpolate_ordered_value(
+            (Reading(left.timestamp, value), Reading(right.timestamp, next_value)),
+            timestamp,
+        )
+
+
+class FuelMeter(BaseMeter[FuelReading], FuelHistory):
+    """Keep one vehicle's receipts and independent numeric interpolation curves."""
 
     @classmethod
     def _make_reading(
@@ -348,36 +397,66 @@ class FuelMeter(BaseMeter[FuelReading]):
             fields = existing.as_dict(derived=False)
         return self._make_reading(value, timestamp, fields)
 
-    @staticmethod
+    @classmethod
     def _derive_readings(
-        readings: list[FuelReading], *, require_distance: set[datetime] | None = None
+        cls,
+        readings: list[FuelReading],
+        *,
+        require_distance: set[datetime] | None = None,
     ) -> list[FuelReading]:
-        """Backfill consumption and cost per 100 km when a full tank closes a group."""
+        """Calculate a single vehicle's history, retaining its initial odometer readings."""
+        return cls._calculate_history(
+            zip(repeat(0), readings), require_distance=require_distance
+        )
+
+    @classmethod
+    def combined_readings(
+        cls, histories: Iterable[Sequence[FuelReading]]
+    ) -> list[FuelReading]:
+        """Merge purchases while keeping each vehicle's odometer and intervals separate.
+
+        Equal timestamps follow the order of the sources. Initial readings establish
+        the local odometer baseline but are not purchases in the combined history.
+        """
+        sources = [zip(repeat(index), rows) for index, rows in enumerate(histories)]
+        chronological = merge(*sources, key=lambda item: item[1].timestamp)
+        return cls._calculate_history(chronological, combined=True)
+
+    @staticmethod
+    def _calculate_history(
+        readings: Iterable[tuple[int, FuelReading]],
+        *,
+        require_distance: set[datetime] | None = None,
+        combined: bool = False,
+    ) -> list[FuelReading]:
+        """Accumulate shared totals and backfill rates only within the closing vehicle."""
         resolved = []
+        odometers: dict[int, float | None] = {}
+        intervals: dict[int, _TankInterval] = defaultdict(_TankInterval)
         total_liters = Decimal(0)
         total_amount = Decimal(0)
         total_distance = Decimal(0)
         covered_liters = Decimal(0)
         covered_distance = Decimal(0)
-        pending_start = 0
-        pending_liters = Decimal(0)
-        pending_distance: Decimal | None = Decimal(0)
-        pending_amount: Decimal | None = Decimal(0)
         priced_liters = Decimal(0)
         priced_distance = Decimal(0)
         covered_amount = Decimal(0)
-        for reading in readings:
+        for vehicle, reading in readings:
+            previous = odometers.get(vehicle)
+            odometers[vehicle] = reading.value
+            if reading.liters is None:
+                # An initial odometer reading breaks a pending group without closing it.
+                intervals.pop(vehicle, None)
+                if combined:
+                    continue
             distance = reading.trip_distance
             if (
                 distance is None
                 and reading.liters is not None
                 and reading.value is not None
-                and resolved
-                and resolved[-1].value is not None
+                and previous is not None
             ):
-                distance = float(
-                    Decimal(str(reading.value)) - Decimal(str(resolved[-1].value))
-                )
+                distance = float(Decimal(str(reading.value)) - Decimal(str(previous)))
             consumption = None
             cost_per_100km = None
             if reading.liters is not None:
@@ -389,47 +468,54 @@ class FuelMeter(BaseMeter[FuelReading]):
                     raise ReadingError(
                         "invalid_refueling", "A trip distance is required"
                     )
+                interval = intervals[vehicle]
                 liters = Decimal(str(reading.liters))
                 total_liters += liters
-                pending_liters += liters
+                interval.liters += liters
                 if distance is None:
-                    pending_distance = None
+                    interval.distance = None
                 else:
                     kilometers = Decimal(str(distance))
                     total_distance += kilometers
-                    if pending_distance is not None:
-                        pending_distance += kilometers
+                    if interval.distance is not None:
+                        interval.distance += kilometers
                 if reading.amount is None:
-                    pending_amount = None
+                    interval.amount = None
                 else:
                     amount = Decimal(str(reading.amount))
                     total_amount += amount
                     priced_liters += liters
-                    if pending_amount is not None:
-                        pending_amount += amount
-            if reading.full_tank or reading.liters is None:
-                # An initial odometer reading breaks a pending group without closing it.
-                if reading.full_tank and pending_distance:
-                    consumption = float(pending_liters * 100 / pending_distance)
-                    covered_liters += pending_liters
-                    covered_distance += pending_distance
-                    if pending_amount is not None:
-                        cost_per_100km = float(pending_amount * 100 / pending_distance)
-                        priced_distance += pending_distance
-                        covered_amount += pending_amount
-                    for index in range(pending_start, len(resolved)):
+                    if interval.amount is not None:
+                        interval.amount += amount
+                if reading.full_tank:
+                    del intervals[vehicle]
+                else:
+                    interval.indexes.append(len(resolved))
+                if reading.full_tank and interval.distance:
+                    consumption = float(interval.liters * 100 / interval.distance)
+                    covered_liters += interval.liters
+                    covered_distance += interval.distance
+                    if interval.amount is not None:
+                        cost_per_100km = float(
+                            interval.amount * 100 / interval.distance
+                        )
+                        priced_distance += interval.distance
+                        covered_amount += interval.amount
+                    for index in interval.indexes:
                         resolved[index] = replace(
                             resolved[index],
                             consumption=consumption,
                             cost_per_100km=cost_per_100km,
                         )
-                pending_start = len(resolved) + 1
-                pending_liters = Decimal(0)
-                pending_distance = Decimal(0)
-                pending_amount = Decimal(0)
-            has_cost = reading.amount is not None or reading.liters is None
+            # A missing receipt price must not hide known costs of other vehicles.
+            has_cost = (
+                reading.amount is not None
+                or reading.liters is None
+                or (combined and priced_liters > 0)
+            )
             item = replace(
                 reading,
+                value=None if combined else reading.value,
                 distance=distance,
                 consumption=consumption,
                 cost_per_100km=cost_per_100km,
@@ -591,30 +677,3 @@ class FuelMeter(BaseMeter[FuelReading]):
         )
         self._readings = readings
         self._notify_listeners()
-
-    def series(self, field: str) -> tuple[Reading | FuelGap, ...]:
-        """Project one numeric field, retaining boundaries where it becomes unavailable."""
-        return tuple(
-            FuelGap(item.timestamp)
-            if (value := getattr(item, field)) is None
-            else Reading(item.timestamp, value)
-            for item in self._readings
-        )
-
-    def value_at(self, field: str, timestamp: datetime) -> float | str | None:
-        """Interpolate numeric values and hold the last fuel type until the next stop."""
-        index = bisect_right(self._readings, timestamp, key=attrgetter("timestamp"))
-        if not index:
-            return None
-        left = self._readings[index - 1]
-        value = getattr(left, field)
-        if field == "fuel_type" or index == len(self._readings) or value is None:
-            return value
-        right = self._readings[index]
-        next_value = getattr(right, field)
-        if next_value is None:
-            return value
-        return interpolate_ordered_value(
-            (Reading(left.timestamp, value), Reading(right.timestamp, next_value)),
-            timestamp,
-        )

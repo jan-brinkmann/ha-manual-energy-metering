@@ -242,11 +242,26 @@ time of refueling and follows Home Assistant Recorder's state retention period.
 The management table shows every refueling with its exact timestamp and
 calculated values.
 
-Open **Compare vehicles** in the vehicle overview and select a measurement.
+With at least two enabled vehicles, the vehicle overview shows available
+history links under **Compare vehicles** and **All vehicles combined**.
+Open **Compare vehicles** and select a measurement.
 Home Assistant History plots all enabled vehicles with data for that measurement
 on the same chart. You can compare distance, consumption, price per liter,
 cost per 100 km, running totals and averages. Each link appears once at least
 two vehicles have data and an enabled sensor for that measurement.
+
+The first enabled vehicle creates six shared sensors. Search for **All vehicles**
+under **Settings → Devices & services → Entities** to find total fuel volume (L),
+total fuel cost (€), total distance (km), average fuel consumption (L/100 km),
+average price per liter (€/L) and average cost per 100 km (€/100 km).
+**All vehicles combined** in the vehicle overview links to their histories.
+
+The sensors update automatically when you change receipts or enable or disable
+vehicles. Partial refuelings immediately contribute to the totals. A full tank
+on **the same vehicle** closes the interval and adds its fuel and distance to
+the average consumption calculation. Average cost per 100 km uses completed
+intervals with all costs recorded. Average price per liter includes every
+purchase with a known amount.
 
 For automations, use `manual_energy_metering.add_refueling` with
 `config_entry_id`, `timestamp`, `liters` and `trip_distance`. If the previous entry

@@ -1,7 +1,8 @@
-"""Expose a vehicle's odometer and refueling measurements as individual sensors."""
+"""Expose individual vehicle measurements and shared fleet sensors."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 
@@ -37,7 +38,8 @@ from .const import (
     UNIT_LITERS,
 )
 from .entity_statistics import ManageEntityStatistics
-from .fuel import FuelGap, FuelMeter
+from .fuel import FLEET_FIELDS, FuelGap, FuelHistory, FuelMeter
+from .fuel_fleet import DATA_FLEET, FuelFleet
 from .fuel_history import FuelStatistics, FuelTypeHistory, first_known_value
 from .interpolation import Reading
 
@@ -163,29 +165,41 @@ FUEL_SENSORS = (
 )
 
 
+FLEET_SENSORS = tuple(
+    replace(description, translation_key=f"fleet_{description.key}")
+    for description in FUEL_SENSORS
+    if description.key in FLEET_FIELDS
+)
+
+
 class FuelSensor(SensorEntity):
-    """Track one vehicle measurement and keep its dated history in sync with edits."""
+    """Track one vehicle or fleet measurement and keep its dated history in sync."""
 
     _attr_has_entity_name = True
     _attr_should_poll = False
     _unrecorded_attributes = frozenset({ATTR_RECENT_READINGS})
 
-    def __init__(self, meter: FuelMeter, description: SensorEntityDescription) -> None:
-        """Associate each sensor with the vehicle and use the odometer for the card."""
+    def __init__(
+        self, meter: FuelHistory, description: SensorEntityDescription
+    ) -> None:
+        """Assign vehicle-specific or stable shared sensor identities."""
         self._meter = meter
         self.entity_description = description
         self._field = description.key
-        self._attr_unique_id = (
-            meter.meter_id
-            if self._field == "value"
-            else f"{meter.meter_id}_{self._field}"
-        )
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, meter.meter_id)},
-            name=meter.name,
-            manufacturer="Manual Energy Metering",
-            model=meter.meter_type,
-        )
+        if isinstance(meter, FuelMeter):
+            self._attr_unique_id = (
+                meter.meter_id
+                if self._field == "value"
+                else f"{meter.meter_id}_{self._field}"
+            )
+            self._attr_device_info = DeviceInfo(
+                identifiers={(DOMAIN, meter.meter_id)},
+                name=meter.name,
+                manufacturer="Manual Energy Metering",
+                model=meter.meter_type,
+            )
+        else:
+            self._attr_unique_id = f"{DOMAIN}_fleet_{self._field}"
         self._recorded = False
         self._previous: tuple[Reading | FuelGap, ...] | None = None
 
@@ -196,8 +210,8 @@ class FuelSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict | None:
-        """Expose the latest receipts and available fuel suggestions on the odometer."""
-        if self._field != "value":
+        """Expose recent receipts and available fuel suggestions only on an odometer."""
+        if self._field != "value" or not isinstance(self._meter, FuelMeter):
             return None
         latest = self._meter.latest_reading
         readings = self._meter.readings
@@ -245,6 +259,8 @@ class FuelSensor(SensorEntity):
         """Queue changed numeric series, including a full backfill after reload."""
         if not self._recorded or self._field == "fuel_type":
             return
+        if isinstance(self._meter, FuelFleet) and not self._meter.has_snapshot:
+            return
         points = self._meter.series(self._field)
         if self._previous == points:
             return
@@ -271,9 +287,12 @@ class FuelSensor(SensorEntity):
                 SensorDeviceClass.VOLUME_STORAGE: "volume",
             }.get(self.device_class),
         )
-        get_instance(self.hass).queue_task(
-            FuelStatistics(metadata, points, self._previous, baseline)
-        )
+        task = FuelStatistics(metadata, points, self._previous, baseline)
+        fleet = self.hass.data.get(DOMAIN, {}).get(DATA_FLEET)
+        if isinstance(self._meter, FuelMeter) and fleet is not None:
+            fleet.async_queue_vehicle_history(task)
+        else:
+            get_instance(self.hass).queue_task(task)
         self._previous = points
 
     @callback

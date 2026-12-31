@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import logging
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -18,11 +19,20 @@ try:
     from homeassistant import loader
     from homeassistant.bootstrap import async_from_config_dict
     from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.db_schema import Statistics, StatisticsMeta
     from homeassistant.components.recorder.history import get_significant_states
     from homeassistant.components.recorder.statistics import statistics_during_period
-    from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+    from homeassistant.components.recorder.websocket_api import (
+        ws_handle_get_statistics_during_period,
+    )
+    from homeassistant.config_entries import (
+        ConfigEntry,
+        ConfigEntryDisabler,
+        ConfigEntryState,
+    )
     from homeassistant.core import HomeAssistant
-    from homeassistant.helpers import entity_platform, entity_registry
+    from homeassistant.helpers import device_registry, entity_platform, entity_registry
+    from sqlalchemy import select
 
     from custom_components import manual_energy_metering as integration
     from custom_components.manual_energy_metering import sensor as sensor_platform
@@ -36,6 +46,7 @@ try:
         export_fuel_csv,
         parse_fuel_csv,
     )
+    from custom_components.manual_energy_metering.fuel_fleet import DATA_FLEET
     from custom_components.manual_energy_metering.fuel_history import (
         _changed_hours,
         _hourly_value,
@@ -44,8 +55,10 @@ try:
     from custom_components.manual_energy_metering.meter import ReadingError
     from custom_components.manual_energy_metering.websocket_api import (
         _meter_payload,
+        websocket_add_reading,
         websocket_card_add_reading,
         websocket_export_readings,
+        websocket_fleet_history,
         websocket_list_readings,
         websocket_update_reading,
     )
@@ -996,6 +1009,92 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
                 connection.send_result.call_args.args[1]["comparison_history_urls"],
             )
 
+    async def test_combined_history_closes_only_the_same_vehicle(self) -> None:
+        """Interleaved purchases share totals but only their own full tank closes a group."""
+        first = self.meter
+        other_entry = SimpleNamespace(data={**_DATA, "meter_id": "van"})
+        second = FuelMeter(self.hass, other_entry, "Van")
+        await first.async_import_readings(
+            [
+                {"timestamp": _START, "value": 1000, "initial": True},
+                {
+                    "timestamp": _START + _HOUR,
+                    "value": 1100,
+                    "liters": 10,
+                    "amount": 15,
+                    "full_tank": False,
+                },
+            ]
+        )
+        await second.async_import_readings(
+            [
+                {"timestamp": _START, "value": 95000, "initial": True},
+                {
+                    "timestamp": _START + 2 * _HOUR,
+                    "value": 95400,
+                    "liters": 20,
+                    "amount": 40,
+                },
+            ]
+        )
+        partial, full = FuelMeter.combined_readings([first.readings, second.readings])
+        self.assertIsNone(partial.consumption)
+        self.assertIsNone(partial.cost_per_100km)
+        self.assertEqual(full.average_consumption, 5)
+        self.assertEqual(full.average_cost_per_100km, 10)
+        self.assertEqual(full.total_liters, 30)
+        self.assertEqual(full.total_amount, 55)
+        self.assertEqual(full.total_distance, 500)
+
+        await first.async_add_reading(
+            1300, _START + 3 * _HOUR, fields={"liters": 20, "amount": 30}
+        )
+        combined = FuelMeter.combined_readings([first.readings, second.readings])
+        self.assertEqual(
+            [row.timestamp for row in combined],
+            [_START + index * _HOUR for index in (1, 2, 3)],
+        )
+        self.assertEqual([row.distance for row in combined], [100, 400, 200])
+        self.assertEqual([row.consumption for row in combined], [10, 5, 10])
+        self.assertEqual([row.cost_per_100km for row in combined], [15, 10, 15])
+        self.assertEqual(combined[-1].average_consumption, 5000 / 700)
+        self.assertEqual(combined[-1].average_cost_per_100km, 8500 / 700)
+        self.assertEqual(combined[-1].average_price_per_liter, 1.7)
+        self.assertEqual(combined[-1].total_distance, 700)
+        self.assertEqual(first.latest_reading.total_liters, 30)
+        self.assertEqual(second.latest_reading.total_liters, 20)
+
+    def test_combined_history_keeps_simultaneous_purchases(self) -> None:
+        """Keep same-time receipts and exclude only the unpriced interval from cost rates."""
+        first = FuelMeter.parse_readings(
+            [
+                {
+                    "timestamp": _START,
+                    "liters": 10,
+                    "trip_distance": 100,
+                    "full_tank": False,
+                },
+                {
+                    "timestamp": _START + _HOUR,
+                    "liters": 10,
+                    "trip_distance": 100,
+                    "amount": 20,
+                },
+            ]
+        )
+        second = FuelMeter.parse_readings(
+            [{"timestamp": _START, "liters": 10, "trip_distance": 200, "amount": 15}]
+        )
+        combined = FuelMeter.combined_readings([first, second])
+        self.assertEqual([row.consumption for row in combined], [10, 5, 10])
+        self.assertEqual([row.cost_per_100km for row in combined], [None, 7.5, None])
+        self.assertEqual(combined[-1].average_cost_per_100km, 7.5)
+        self.assertEqual(combined[-1].average_consumption, 7.5)
+        self.assertEqual(combined[-1].total_amount, 35)
+        self.assertEqual(combined[1].total_amount, 15)
+        self.assertEqual(combined[1].average_price_per_liter, 1.5)
+        self.assertEqual(FuelMeter.combined_readings([]), [])
+
     async def test_history_gaps(self) -> None:
         """Keep zero-distance stops as boundaries for both distance-dependent measurements."""
         await self.meter.async_add_reading(
@@ -1032,8 +1131,8 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
 class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
     """Verify the vehicle sensors and their histories against the SQLite recorder."""
 
-    async def test_vehicle_upgrade_and_dated_sensor_history(self) -> None:
-        """Upgrade an existing vehicle and verify its backfilled and edited history."""
+    async def asyncSetUp(self) -> None:
+        """Start a temporary Home Assistant instance with the SQLite recorder."""
         hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
         hass.config.skip_pip = True
         loader.async_setup(hass)
@@ -1049,6 +1148,229 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         await hass.async_start()
         recorder = get_instance(hass)
         await asyncio.wait_for(recorder.async_recorder_ready.wait(), timeout=10)
+        self.hass = hass
+        self.recorder = recorder
+
+    async def _setup_fleet(self, *names: str) -> list[ConfigEntry]:
+        """Set up real vehicle platforms while substituting the HTTP and panel services."""
+        hass = self.hass
+        with (
+            patch.object(integration, "async_register_readings_panel"),
+            patch.object(integration, "async_register_websocket_commands"),
+            patch.object(hass, "http", Mock()),
+        ):
+            await integration.async_setup(hass, {})
+        hass.config.components.add(DOMAIN)
+        entries = []
+        for name in names:
+            entry = ConfigEntry(
+                data={**_DATA, "meter_id": name},
+                discovery_keys=MappingProxyType({}),
+                domain=DOMAIN,
+                minor_version=1,
+                options={},
+                source="user",
+                subentries_data=None,
+                title=name,
+                unique_id=name,
+                version=6,
+            )
+            await hass.config_entries.async_add(entry)
+            self.assertIs(entry.state, ConfigEntryState.LOADED)
+            entries.append(entry)
+        return entries
+
+    async def test_fleet_sensors_follow_vehicle_changes(self) -> None:
+        """Verify six independent entities, their history and vehicle membership changes."""
+        hass, recorder = self.hass, self.recorder
+        entries = await self._setup_fleet("car", "van")
+        car, van = (entry.runtime_data for entry in entries)
+        await car.async_add_reading(
+            1000, _START, fields={"liters": 10, "amount": 15, "trip_distance": 100}
+        )
+        await van.async_add_reading(
+            500, _START, fields={"liters": 20, "amount": 40, "trip_distance": 400}
+        )
+        end = _START + 2 * _HOUR
+        await hass.async_block_till_done()
+        connection = Mock()
+        connection.user.is_admin = True
+        websocket_add_reading(
+            hass,
+            connection,
+            {
+                "id": 1,
+                "type": f"{DOMAIN}/readings/add",
+                "config_entry_id": entries[0].entry_id,
+                "timestamp": end.isoformat(),
+                "value": 1200,
+                "liters": 20,
+                "amount": 30,
+            },
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        fleet = hass.data[DOMAIN][DATA_FLEET]
+        ids = fleet.entity_ids.copy()
+        expected = {
+            "total_liters": (50, "L"),
+            "total_amount": (85, "€"),
+            "total_distance": (700, "km"),
+            "average_consumption": (5000 / 700, "L/100 km"),
+            "average_price_per_liter": (1.7, "€/L"),
+            "average_cost_per_100km": (8500 / 700, "€/100 km"),
+        }
+        self.assertEqual(ids.keys(), expected.keys())
+        self.assertEqual(len(fleet.readings), 2)
+        registry = entity_registry.async_get(hass)
+        links = connection.send_result.call_args.args[1]["fleet_history_urls"]
+        volume_link = parse_qs(urlsplit(links["total_liters"]).query)
+        self.assertEqual(volume_link["end_date"], [end.isoformat()])
+        for field, (value, unit) in expected.items():
+            state = hass.states.get(ids[field])
+            self.assertAlmostEqual(float(state.state), value)
+            self.assertEqual(state.attributes["unit_of_measurement"], unit)
+            self.assertIsNone(registry.async_get(ids[field]).config_entry_id)
+            self.assertEqual(
+                parse_qs(urlsplit(links[field]).query)["entity_id"], [ids[field]]
+            )
+
+        async def history():
+            """Read the recorded hourly aggregates after all pending updates."""
+            await hass.async_block_till_done()
+            await recorder.async_block_till_done()
+            return await recorder.async_add_executor_job(
+                statistics_during_period,
+                hass,
+                _START,
+                end + _HOUR,
+                set(ids.values()),
+                "hour",
+                None,
+                {"state", "mean"},
+            )
+
+        stats = await history()
+        self.assertEqual(stats.keys(), set(ids.values()))
+        volume = ids["total_liters"]
+        self.assertEqual([row["state"] for row in stats[volume]], [40, 50])
+
+        tracked = [volume, car.entity_ids["total_liters"]]
+
+        def recorded_ids():
+            """Use database row IDs to detect a destructive rebuild on reload."""
+            with recorder.get_session() as session:
+                return set(
+                    session.execute(
+                        select(Statistics.id, Statistics.created_ts)
+                        .join(StatisticsMeta)
+                        .where(StatisticsMeta.statistic_id.in_(tracked))
+                    )
+                )
+
+        before = await recorder.async_add_executor_job(recorded_ids)
+        self.assertEqual(len(before), 4)
+        await asyncio.gather(
+            *(hass.config_entries.async_reload(entry.entry_id) for entry in entries)
+        )
+        self.assertEqual(await history(), stats)
+        self.assertEqual(await recorder.async_add_executor_job(recorded_ids), before)
+        car, van = (entry.runtime_data for entry in entries)
+        await van.async_update_reading(
+            _START,
+            500,
+            _START,
+            fields={"liters": 30, "amount": 60, "trip_distance": 400},
+        )
+        stats = await history()
+        self.assertEqual([row["state"] for row in stats[volume]], [50, 60])
+        await car.async_delete_reading(end)
+        stats = await history()
+        self.assertEqual([row["state"] for row in stats[volume]], [40])
+
+        devices = device_registry.async_get(hass)
+        device_id = registry.async_get(van.entity_ids["value"]).device_id
+        devices.async_update_device(
+            device_id, disabled_by=device_registry.DeviceEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        self.assertEqual(float(hass.states.get(volume).state), 10)
+        single = _meter_payload(car, hass=hass)
+        self.assertEqual(single["comparison_history_urls"], {})
+        self.assertEqual(single["fleet_history_urls"], {})
+        self.assertFalse(single["fleet_history_pending"])
+        self.assertTrue(single["history_urls"]["total_liters"])
+        devices.async_update_device(device_id, disabled_by=None)
+        await hass.async_block_till_done()
+        self.assertEqual(float(hass.states.get(volume).state), 40)
+        await hass.config_entries.async_set_disabled_by(
+            entries[0].entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        self.assertEqual(float(hass.states.get(volume).state), 30)
+        await hass.config_entries.async_set_disabled_by(
+            entries[1].entry_id, ConfigEntryDisabler.USER
+        )
+        self.assertEqual(await history(), {})
+        self.assertEqual(hass.states.get(volume).state, "unknown")
+        await hass.config_entries.async_set_disabled_by(entries[0].entry_id, None)
+        await hass.async_block_till_done()
+        self.assertEqual(float(hass.states.get(volume).state), 10)
+        self.assertEqual(fleet.entity_ids, ids)
+
+    async def test_fleet_links_wait_for_recorder_commit(self) -> None:
+        """Only offer fleet links once Home Assistant's hourly history query can read them."""
+        hass = self.hass
+        entry, empty = await self._setup_fleet("car", "van")
+        await hass.async_block_till_done()
+        meter = entry.runtime_data
+        pending = hass.loop.create_future()
+        with patch.object(
+            self.recorder, "async_get_commit_future", return_value=pending
+        ):
+            await meter.async_add_reading(
+                1000, _START, fields={**_RECEIPT, "trip_distance": 400}
+            )
+            await meter.async_add_reading(1500, _START + 2 * _HOUR, fields=_RECEIPT)
+            await hass.async_block_till_done()
+        # An enabled vehicle counts even before its first refueling.
+        self.assertTrue(_meter_payload(meter, hass=hass)["fleet_history_pending"])
+        with patch.object(empty, "disabled_by", ConfigEntryDisabler.USER):
+            single = _meter_payload(meter, hass=hass)
+            self.assertFalse(single["fleet_history_pending"])
+            self.assertEqual(single["fleet_history_urls"], {})
+        connection = Mock()
+        connection.user.is_admin = True
+        websocket_fleet_history(
+            hass, connection, {"id": 1, "type": f"{DOMAIN}/fuel/history"}
+        )
+        await asyncio.sleep(0)
+        connection.send_result.assert_not_called()
+        await self.recorder.async_block_till_done()
+        pending.set_result(None)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        urls = connection.send_result.call_args.args[1]
+        self.assertFalse(_meter_payload(meter, hass=hass)["fleet_history_pending"])
+        for field in ("total_liters", "average_consumption"):
+            query = parse_qs(urlsplit(urls[field]).query)
+            start = datetime.fromisoformat(query["start_date"][0]) - _HOUR
+            await ws_handle_get_statistics_during_period(
+                hass,
+                connection,
+                {
+                    "id": 2,
+                    "start_time": start.isoformat(),
+                    "end_time": query["end_date"][0],
+                    "statistic_ids": query["entity_id"],
+                    "period": "hour",
+                    "types": {"mean", "state"},
+                },
+            )
+            result = json.loads(connection.send_message.call_args.args[0])["result"]
+            self.assertEqual(len(result[query["entity_id"][0]]), 2)
+
+    async def test_vehicle_upgrade_and_dated_sensor_history(self) -> None:
+        """Upgrade an existing vehicle and verify its backfilled and edited history."""
+        hass, recorder = self.hass, self.recorder
         entry = ConfigEntry(
             data=_DATA,
             discovery_keys=MappingProxyType({}),

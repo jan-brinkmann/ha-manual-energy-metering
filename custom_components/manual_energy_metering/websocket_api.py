@@ -41,8 +41,9 @@ from .csv_transfer import (
     export_meter_csv,
     export_statistics_csv,
 )
-from .fuel import FUEL_FIELDS, FuelMeter, FuelReading
+from .fuel import FLEET_FIELDS, FUEL_FIELDS, FuelMeter, FuelReading
 from .fuel_csv import export_fuel_csv
+from .fuel_fleet import DATA_FLEET, active_vehicles
 from .fuel_history import has_isolated_endpoint
 from .interpolation import ONE_HOUR, hourly_consumption, paginate_readings
 from .meter import ManualEnergyMetering, ReadingError
@@ -52,6 +53,7 @@ from .statistics_export import (
 )
 
 WS_LIST_READINGS = f"{DOMAIN}/readings/list"
+WS_FLEET_HISTORY = f"{DOMAIN}/fuel/history"
 WS_ADD_READING = f"{DOMAIN}/readings/add"
 WS_UPDATE_READING = f"{DOMAIN}/readings/update"
 WS_DELETE_READING = f"{DOMAIN}/readings/delete"
@@ -66,17 +68,12 @@ _REFUELING_FIELDS = {
     vol.Optional(key): bool if key == "full_tank" else vol.Any(None, int, float, str)
     for key in FUEL_FIELDS
 }
-_FUEL_COMPARISON_FIELDS = (
+_CALCULATED_FUEL_FIELDS = (
     "distance",
     "consumption",
     "price_per_liter",
     "cost_per_100km",
-    "total_liters",
-    "total_amount",
-    "total_distance",
-    "average_consumption",
-    "average_price_per_liter",
-    "average_cost_per_100km",
+    *FLEET_FIELDS,
 )
 _HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.1"
 
@@ -84,6 +81,7 @@ _HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.
 def async_register_websocket_commands(hass: HomeAssistant) -> None:
     """Register commands used by the management panel and dashboard card."""
     websocket_api.async_register_command(hass, websocket_list_readings)
+    websocket_api.async_register_command(hass, websocket_fleet_history)
     websocket_api.async_register_command(hass, websocket_add_reading)
     websocket_api.async_register_command(hass, websocket_update_reading)
     websocket_api.async_register_command(hass, websocket_delete_reading)
@@ -182,23 +180,16 @@ def _fuel_history_url(
     )
 
 
-def _fuel_comparison_urls(hass: HomeAssistant) -> dict[str, str | None]:
+def _fuel_comparison_urls(
+    hass: HomeAssistant, vehicles: list[FuelMeter]
+) -> dict[str, str | None]:
     """Compare active vehicle sensors with measurements for the same calculated field."""
-    vehicles = [
-        (entry.runtime_data.entity_ids, entry.runtime_data.readings)
-        for entry in hass.config_entries.async_loaded_entries(DOMAIN)
-        if not entry.disabled_by
-        and isinstance(entry.runtime_data, FuelMeter)
-        and entry.runtime_data.latest_reading is not None
-    ]
-    if len(vehicles) < 2:
-        return {}
-
+    histories = [(meter.entity_ids, meter.readings) for meter in vehicles]
     registry = er.async_get(hass)
     urls = {}
-    for field in _FUEL_COMPARISON_FIELDS:
+    for field in _CALCULATED_FUEL_FIELDS:
         sources = []
-        for entity_ids, rows in vehicles:
+        for entity_ids, rows in histories:
             if (entity_id := entity_ids.get(field)) is None:
                 continue
             if (entry := registry.async_get(entity_id)) is not None and entry.disabled:
@@ -214,6 +205,19 @@ def _fuel_comparison_urls(hass: HomeAssistant) -> dict[str, str | None]:
     return urls
 
 
+def _fleet_history_urls(hass: HomeAssistant) -> dict[str, str | None]:
+    """Link to the actual registered fleet sensors, including renamed entities."""
+    fleet = hass.data.get(DOMAIN, {}).get(DATA_FLEET)
+    if fleet is None or fleet.latest_reading is None:
+        return {}
+    rows = fleet.readings
+    return {
+        field: _fuel_history_url(field, [(entity_id, rows)])
+        for field, entity_id in fleet.entity_ids.items()
+        if any(getattr(row, field) is not None for row in reversed(rows))
+    }
+
+
 def _meter_payload(
     meter: ManualEnergyMetering | FuelMeter,
     requested_page: int | None = None,
@@ -226,6 +230,9 @@ def _meter_payload(
     last_timestamp = all_readings[-1].timestamp if all_readings else None
     readings, page, page_count = paginate_readings(all_readings, requested_page)
     if isinstance(meter, FuelMeter):
+        vehicles = active_vehicles(hass) if hass else []
+        show_groups = hass is not None and len(vehicles) > 1
+        fleet = hass.data.get(DOMAIN, {}).get(DATA_FLEET) if show_groups else None
         return {
             "name": meter.name,
             CONF_METER_TYPE: meter.meter_type,
@@ -243,7 +250,11 @@ def _meter_payload(
                 )
                 for field, entity_id in meter.entity_ids.items()
             },
-            "comparison_history_urls": _fuel_comparison_urls(hass) if hass else {},
+            "comparison_history_urls": (
+                _fuel_comparison_urls(hass, vehicles) if show_groups else {}
+            ),
+            "fleet_history_urls": _fleet_history_urls(hass) if show_groups else {},
+            "fleet_history_pending": bool(fleet and fleet.history_pending),
         }
     converted_unit = meter.converted_statistics_unit
     secondary_units = meter.secondary_units
@@ -366,6 +377,20 @@ def _refueling_fields(msg: dict[str, Any]) -> dict[str, Any]:
     return {key: msg[key] for key in FUEL_FIELDS if key in msg}
 
 
+async def _async_send_updated_readings(
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    meter: ManualEnergyMetering | FuelMeter,
+) -> None:
+    """Return updated history links after the fleet has processed the saved receipt."""
+    hass = meter.hass
+    if isinstance(meter, FuelMeter) and (
+        fleet := hass.data.get(DOMAIN, {}).get(DATA_FLEET)
+    ):
+        await fleet.async_wait_for_update()
+    connection.send_result(msg["id"], _meter_payload(meter, msg.get("page"), hass=hass))
+
+
 def _send_reading_error(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -373,6 +398,22 @@ def _send_reading_error(
 ) -> None:
     """Send a stable error code that the panel can localize."""
     connection.send_error(msg["id"], err.translation_key, str(err))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): WS_FLEET_HISTORY})
+@websocket_api.async_response
+async def websocket_fleet_history(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return the links once the fleet statistics can be read by Home Assistant History."""
+    if fleet := hass.data.get(DOMAIN, {}).get(DATA_FLEET):
+        await fleet.async_wait_for_history()
+    # A vehicle may have been disabled while the recorder was committing.
+    links = _fleet_history_urls(hass) if len(active_vehicles(hass)) > 1 else {}
+    connection.send_result(msg["id"], links)
 
 
 @callback
@@ -617,9 +658,7 @@ async def websocket_add_reading(
     except ReadingError as err:
         _send_reading_error(connection, msg, err)
         return
-    connection.send_result(
-        msg["id"], _meter_payload(meter, msg.get("page"), hass=hass)
-    )
+    await _async_send_updated_readings(connection, msg, meter)
 
 
 @websocket_api.require_admin
@@ -651,9 +690,7 @@ async def websocket_update_reading(
     except ReadingError as err:
         _send_reading_error(connection, msg, err)
         return
-    connection.send_result(
-        msg["id"], _meter_payload(meter, msg.get("page"), hass=hass)
-    )
+    await _async_send_updated_readings(connection, msg, meter)
 
 
 @websocket_api.require_admin
@@ -679,9 +716,7 @@ async def websocket_delete_reading(
     except ReadingError as err:
         _send_reading_error(connection, msg, err)
         return
-    connection.send_result(
-        msg["id"], _meter_payload(meter, msg.get("page"), hass=hass)
-    )
+    await _async_send_updated_readings(connection, msg, meter)
 
 
 @websocket_api.websocket_command(

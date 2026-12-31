@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_right
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from itertools import batched, pairwise
+from itertools import batched, pairwise, zip_longest
 from operator import attrgetter
 
 from homeassistant.components.recorder.core import Recorder
@@ -22,9 +22,10 @@ from homeassistant.components.recorder.tasks import RecorderTask
 from homeassistant.components.recorder.util import session_scope
 from homeassistant.const import STATE_UNKNOWN
 from sqlalchemy import delete, insert, select, update
+from sqlalchemy.orm import Session
 
 from .fuel import FuelGap, FuelReading, history_too_long
-from .interpolation import ONE_HOUR, Reading, interpolate_ordered_value
+from .interpolation import ONE_HOUR, Reading
 
 type _Series = tuple[Reading | FuelGap, ...]
 _LOGGER = logging.getLogger(__name__)
@@ -94,9 +95,23 @@ def _hourly_value(
         finish = min(end, right.timestamp)
         first = last = left.value
         if right.value is not None:
-            first = interpolate_ordered_value((left, right), begin)
-            last = interpolate_ordered_value((left, right), finish)
-            assert first is not None and last is not None
+            duration = (right.timestamp - left.timestamp).total_seconds()
+            delta = right.value - left.value
+            first += delta * ((begin - left.timestamp).total_seconds() / duration)
+            if finish == right.timestamp:
+                last = right.value
+            else:
+                last += delta * ((finish - left.timestamp).total_seconds() / duration)
+        # Most hours fall entirely within a single interval between purchases.
+        if begin == start and finish == end:
+            if baseline is not None:
+                return StatisticData(start=start, state=last, sum=last - baseline)
+            return StatisticData(
+                start=start,
+                mean=(first + last) / 2,
+                min=min(first, last),
+                max=max(first, last),
+            )
         values.extend((first, last))
         segments.append((first / 2 + last / 2, (finish - begin).total_seconds()))
 
@@ -115,7 +130,7 @@ def _hourly_value(
 
 @dataclass(slots=True)
 class FuelStatistics(RecorderTask):
-    """Replace the affected hours of one vehicle sensor in a single transaction."""
+    """Reconcile the affected hours of a vehicle or fleet sensor in one transaction."""
 
     metadata: StatisticMetaData
     points: _Series
@@ -123,7 +138,7 @@ class FuelStatistics(RecorderTask):
     baseline: float | None
 
     def run(self, instance: Recorder) -> None:
-        """Rebuild on attachment or a changed first register reading, otherwise patch hours."""
+        """Preserve matching history on attachment and patch only changed hours on edits."""
         entity_id = self.metadata["statistic_id"]
         if history_too_long(self.points):
             # Keep legacy receipts available for correction without expanding their span.
@@ -133,6 +148,12 @@ class FuelStatistics(RecorderTask):
             manager = instance.statistics_meta_manager
             existing = manager.get_many(session, statistic_ids={entity_id})
             _, metadata_id = manager.update_or_add(session, self.metadata, existing)
+            if (
+                self.previous is None
+                and entity_id in existing
+                and self._matches_recorded_history(session, metadata_id)
+            ):
+                return
             rebuild = (
                 self.previous is None
                 or history_too_long(self.previous)
@@ -167,9 +188,32 @@ class FuelStatistics(RecorderTask):
 
                 rows = list(self._rows(metadata_id, chunk))
                 if rows:
-                    session.execute(insert(Statistics), rows)
+                    session.execute(insert(Statistics.__table__), rows)
 
-    def _rows(self, metadata_id: int, hours: tuple[datetime, ...]) -> Iterator[dict]:
+    def _matches_recorded_history(self, session: Session, metadata_id: int) -> bool:
+        """Verify all stored hours, including gaps and corrections inside the time span.
+
+        A restart has no previous series in memory. Compare in bounded batches so a
+        matching history stays readable and a missing or stale row triggers a rebuild.
+        """
+        fields = (
+            ("state", "sum") if self.baseline is not None else ("mean", "min", "max")
+        )
+        query = (
+            select(Statistics.start_ts, *(getattr(Statistics, key) for key in fields))
+            .where(Statistics.metadata_id == metadata_id)
+            .order_by(Statistics.start_ts)
+        )
+        expected = self._rows(metadata_id, _changed_hours((), self.points))
+        with session.execute(query).yield_per(1000) as stored:
+            for actual, row in zip_longest(stored, expected):
+                if actual is None or row is None:
+                    return False
+                if actual != (row["start_ts"], *(row[key] for key in fields)):
+                    return False
+        return True
+
+    def _rows(self, metadata_id: int, hours: Iterable[datetime]) -> Iterator[dict]:
         """Yield only covered hours and preserve gaps after deletions."""
         for start in hours:
             row = _hourly_value(self.points, start, baseline=self.baseline)

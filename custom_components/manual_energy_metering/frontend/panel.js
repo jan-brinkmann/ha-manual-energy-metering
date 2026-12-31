@@ -43,6 +43,8 @@ const TRANSLATIONS = {
     openConsumptionHistory: "Open consumption history",
     openCumulativeHistory: "Open cumulative consumption history",
     compareVehicles: "Compare vehicles",
+    fleetHistory: "All vehicles combined",
+    fleetHistoryPending: "Preparing history in Home Assistant…",
     newReading: "Add a new meter reading",
     editReading: "Edit meter reading",
     dateTime: "Reading date and time",
@@ -184,6 +186,8 @@ const TRANSLATIONS = {
     openConsumptionHistory: "Verbrauchsverlauf öffnen",
     openCumulativeHistory: "Kumulierten Verbrauch öffnen",
     compareVehicles: "Fahrzeuge vergleichen",
+    fleetHistory: "Alle Fahrzeuge zusammen",
+    fleetHistoryPending: "Home Assistant erstellt den Verlauf…",
     newReading: "Neuen Zählerstand eintragen",
     editReading: "Zählerstand bearbeiten",
     dateTime: "Ablesedatum und Uhrzeit",
@@ -647,6 +651,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     this.shadowRoot
       .querySelector("#reading-form")
       ?.addEventListener("submit", (event) => this._submit(event));
+    if (this.shadowRoot.querySelector(".fleet-history [role=status]")) {
+      this._loadFleetHistory();
+    }
     this.shadowRoot
       .querySelector("#back-button")
       ?.addEventListener("click", () => window.history.back());
@@ -2644,28 +2651,63 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     }).join("");
   }
 
+  /** Refresh fleet links after the recorder commits, keeping the form and focus intact. */
+  async _loadFleetHistory() {
+    const data = this._data;
+    try {
+      const urls = await this._hass.callWS({ type: `${DOMAIN}/fuel/history` });
+      if (data !== this._data || !data.fleet_history_pending) {
+        return;
+      }
+      data.fleet_history_pending = false;
+      data.fleet_history_urls = urls;
+      const status = this.shadowRoot.querySelector(".fleet-history [role=status]");
+      if (!status) {
+        return;
+      }
+      const links = this._renderFuelHistoryRows(urls);
+      if (links) {
+        status.outerHTML = links;
+      } else {
+        status.closest("details").remove();
+      }
+    } catch (error) {
+      if (data === this._data && data.fleet_history_pending) {
+        const status = this.shadowRoot.querySelector(".fleet-history [role=status]");
+        if (status) {
+          status.textContent = this._localizedError(error);
+        }
+      }
+    }
+  }
+
   /**
-   * Render vehicle histories and comparisons or utility statistics and secondary units.
+   * Render vehicle, comparison and fleet histories or utility statistics and secondary units.
    *
    * @returns {string} Reference HTML or an empty string.
    */
   _renderStatisticReferences() {
     if (this._data?.meter_type === "fuel" && this._hass?.panels?.history) {
       const history = this._renderFuelHistoryRows(this._data.history_urls);
-      const comparison = this._renderFuelHistoryRows(
-        this._data.comparison_history_urls ?? {}
-      );
-      if (!comparison) {
-        return history;
-      }
-      const open = this.shadowRoot.querySelector(".vehicle-comparison")?.open;
-      return `
-        ${history}
-        <details class="vehicle-comparison" ${open ? "open" : ""}>
-          <summary>${this._escape(this._t.compareVehicles)}</summary>
-          ${comparison}
-        </details>
-      `;
+      const groups = [
+        ["vehicle-comparison", this._t.compareVehicles, this._data.comparison_history_urls],
+        ["fleet-history", this._t.fleetHistory, this._data.fleet_history_urls],
+      ];
+      return history + groups.map(([name, label, urls]) => {
+        const links = name === "fleet-history" && this._data.fleet_history_pending
+          ? `<p role="status">${this._escape(this._t.fleetHistoryPending)}</p>`
+          : this._renderFuelHistoryRows(urls ?? {});
+        if (!links) {
+          return "";
+        }
+        const open = this.shadowRoot.querySelector(`.${name}`)?.open;
+        return `
+          <details class="${name}" ${open ? "open" : ""}>
+            <summary>${this._escape(label)}</summary>
+            ${links}
+          </details>
+        `;
+      }).join("");
     }
     if (!this._data?.statistic_id) {
       return "";
@@ -2846,8 +2888,10 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         overflow-wrap: anywhere;
         user-select: all;
       }
-      .secondary-entities, .vehicle-comparison { margin-top: 14px; }
-      .secondary-entities summary, .vehicle-comparison summary { cursor: pointer; }
+      .secondary-entities, .vehicle-comparison, .fleet-history { margin-top: 14px; }
+      .secondary-entities summary, .vehicle-comparison summary, .fleet-history summary {
+        cursor: pointer;
+      }
       .secondary-unit-options {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));

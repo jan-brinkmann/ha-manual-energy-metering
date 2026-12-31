@@ -33,6 +33,7 @@ from .const import (
     SERVICE_DELETE_READING,
 )
 from .fuel import FUEL_FIELDS, FuelMeter
+from .fuel_fleet import DATA_FLEET, FuelFleet
 from .meter import ManualEnergyMetering, ReadingError
 from .panel import async_register_readings_panel
 from .vision_http import VisionRecognitionView
@@ -78,8 +79,9 @@ ADD_REFUELING_SCHEMA = vol.Schema(
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    """Set up integration-level actions."""
+    """Set up integration-level actions and the shared vehicle history."""
     hass.data.setdefault(DOMAIN, {})
+    hass.data[DOMAIN].setdefault(DATA_FLEET, FuelFleet(hass, config))
     await async_register_readings_panel(hass)
     hass.http.register_view(VisionRecognitionView)
     async_register_websocket_commands(hass)
@@ -162,7 +164,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up one manually configured meter."""
+    """Set up one meter and subscribe to vehicle updates for the shared sensors."""
     name = entry.data.get(CONF_NAME, entry.title)
     meter = (
         FuelMeter(hass, entry, name)
@@ -190,6 +192,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = meter
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if isinstance(meter, FuelMeter) and (fleet := hass.data[DOMAIN].get(DATA_FLEET)):
+        await fleet.async_attach(entry)
     return True
 
 

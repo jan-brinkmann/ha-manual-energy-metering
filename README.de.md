@@ -255,12 +255,30 @@ wechselt zum Tankzeitpunkt. Für diesen Textsensor gilt die Aufbewahrungsdauer
 des Home-Assistant-Recorders. Die Verwaltungstabelle zeigt alle Tankvorgänge
 mit ihren genauen Zeitpunkten und den berechneten Werten.
 
-Öffne in der Fahrzeugübersicht **Fahrzeuge vergleichen** und wähle eine
+Ab zwei aktiven Fahrzeugen zeigt die Fahrzeugübersicht die verfügbaren
+Verlaufslinks unter **Fahrzeuge vergleichen** und **Alle Fahrzeuge zusammen**.
+Öffne **Fahrzeuge vergleichen** und wähle eine
 Kennzahl. Der Home-Assistant-Verlauf zeigt die Kurven aller aktiven Fahrzeuge
 mit Messwerten für diese Kennzahl im selben Diagramm. Du kannst Strecke,
 Verbrauch, Literpreis, Kosten pro 100 km sowie die Summen und Durchschnittswerte
 vergleichen. Ein Link erscheint, sobald mindestens zwei Fahrzeuge dafür
 Messwerte und einen aktivierten Sensor haben.
+
+Beim ersten aktiven Fahrzeug legt die Integration einmalig sechs gemeinsame
+Sensoren an. Suche unter **Einstellungen → Geräte & Dienste → Entitäten** nach
+**Alle Fahrzeuge**. Die Sensoren liefern Gesamtmenge (L), Gesamtkosten (€),
+Gesamtstrecke (km), Durchschnittsverbrauch (L/100 km), Durchschnittspreis
+(€/L) und Durchschnittskosten (€/100 km). In der Fahrzeugübersicht öffnet
+**Alle Fahrzeuge zusammen** die Verlaufslinks zu diesen Sensoren.
+
+Die Sensoren aktualisieren sich automatisch, sobald du Tankvorgänge änderst
+oder Fahrzeuge aktivierst oder deaktivierst. Für die Durchschnittswerte
+addiert die Integration die Mengen, Strecken und Kosten der berücksichtigten
+Tankvorgänge. Eine Teilbetankung zählt sofort zu den Summen. Erst wenn
+**dasselbe Fahrzeug** wieder volltankt, zählt der Tankabschnitt für den
+Durchschnittsverbrauch und bei vollständigen Beträgen für die Durchschnittskosten
+pro 100 km. Für den Durchschnittspreis pro Liter zählen alle Tankvorgänge
+mit bekanntem Betrag.
 
 Für Automatisierungen nutze `manual_energy_metering.add_refueling` mit
 `config_entry_id`, `timestamp`, `liters` und `trip_distance`. Mit einem vorherigen

@@ -141,25 +141,14 @@ class ReadingError(ValueError):
 _ReadingT = TypeVar("_ReadingT", bound=Reading[float | None])
 
 
-class BaseMeter(Generic[_ReadingT]):
-    """Own a timestamped reading timeline, its persistent store and write lock."""
+class ReadingHistory(Generic[_ReadingT]):
+    """Keep a chronological series and notify its sensors when it changes."""
 
-    def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, name: str
-    ) -> None:
-        """Initialize the shared reading store."""
-        self.hass = hass
-        self.entry = entry
+    def __init__(self, name: str) -> None:
+        """Start with an empty timeline and no listeners."""
         self.name = name
-        self.meter_id: str = entry.data[CONF_METER_ID]
-        self.meter_type: str = entry.data[CONF_METER_TYPE]
-        self.unit: str = entry.data[CONF_UNIT]
-        self._store: Store[dict[str, Any]] = Store(
-            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{self.meter_id}"
-        )
         self._readings: list[_ReadingT] = []
         self._listeners: set[Callable[[], None]] = set()
-        self._lock = asyncio.Lock()
 
     @property
     def readings(self) -> tuple[_ReadingT, ...]:
@@ -182,6 +171,33 @@ class BaseMeter(Generic[_ReadingT]):
             self._listeners.discard(listener)
 
         return remove_listener
+
+    def _notify_listeners(self) -> None:
+        """Notify all sensors after a history change."""
+        for listener in tuple(self._listeners):
+            try:
+                listener()
+            except Exception:
+                _LOGGER.exception("Could not notify a reading listener for %s", self.name)
+
+
+class BaseMeter(ReadingHistory[_ReadingT]):
+    """Own a timestamped reading timeline, its persistent store and write lock."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, name: str
+    ) -> None:
+        """Initialize the shared reading store."""
+        super().__init__(name)
+        self.hass = hass
+        self.entry = entry
+        self.meter_id: str = entry.data[CONF_METER_ID]
+        self.meter_type: str = entry.data[CONF_METER_TYPE]
+        self.unit: str = entry.data[CONF_UNIT]
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{self.meter_id}"
+        )
+        self._lock = asyncio.Lock()
 
     async def async_wait_for_pending_writes(self) -> None:
         """Let in-flight reading and option writes finish before a reload."""
@@ -269,14 +285,6 @@ class BaseMeter(Generic[_ReadingT]):
     ) -> None:
         """Persist a timeline with the timestamp of any added or edited reading."""
         raise NotImplementedError
-
-    def _notify_listeners(self) -> None:
-        """Notify all sensors after a successful write."""
-        for listener in tuple(self._listeners):
-            try:
-                listener()
-            except Exception:
-                _LOGGER.exception("Could not notify a reading listener for %s", self.name)
 
     @staticmethod
     def _normalize_timestamp(value: Any) -> datetime:

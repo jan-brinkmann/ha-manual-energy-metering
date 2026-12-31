@@ -242,6 +242,12 @@ time of refueling and follows Home Assistant Recorder's state retention period.
 The management table shows every refueling with its exact timestamp and
 calculated values.
 
+Open **Compare vehicles** in the vehicle overview and select a measurement.
+Home Assistant History plots all enabled vehicles with data for that measurement
+on the same chart. You can compare distance, consumption, price per liter,
+cost per 100 km, running totals and averages. Each link appears once at least
+two vehicles have data and an enabled sensor for that measurement.
+
 For automations, use `manual_energy_metering.add_refueling` with
 `config_entry_id`, `timestamp`, `liters` and `trip_distance`. If the previous entry
 has an odometer reading, you can supply `odometer` in place of `trip_distance`.

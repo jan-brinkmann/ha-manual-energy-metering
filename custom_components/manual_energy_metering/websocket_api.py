@@ -41,7 +41,7 @@ from .csv_transfer import (
     export_meter_csv,
     export_statistics_csv,
 )
-from .fuel import FUEL_FIELDS, FuelMeter
+from .fuel import FUEL_FIELDS, FuelMeter, FuelReading
 from .fuel_csv import export_fuel_csv
 from .fuel_history import has_isolated_endpoint
 from .interpolation import ONE_HOUR, hourly_consumption, paginate_readings
@@ -66,6 +66,18 @@ _REFUELING_FIELDS = {
     vol.Optional(key): bool if key == "full_tank" else vol.Any(None, int, float, str)
     for key in FUEL_FIELDS
 }
+_FUEL_COMPARISON_FIELDS = (
+    "distance",
+    "consumption",
+    "price_per_liter",
+    "cost_per_100km",
+    "total_liters",
+    "total_amount",
+    "total_distance",
+    "average_consumption",
+    "average_price_per_liter",
+    "average_cost_per_100km",
+)
 _HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.1"
 
 
@@ -151,8 +163,62 @@ def _export_statistics_history_url(item: dict[str, Any]) -> str | None:
     )
 
 
+def _fuel_history_url(
+    field: str, sources: list[tuple[str, tuple[FuelReading, ...]]]
+) -> str | None:
+    """Cover the full time range of the selected sensors, including isolated endpoints."""
+    if not sources:
+        return None
+    start = min(rows[0].timestamp for _, rows in sources)
+    last, include_last_hour = max(
+        (rows[-1].timestamp, field == "fuel_type" or has_isolated_endpoint(rows, field))
+        for _, rows in sources
+    )
+    return _statistics_history_url(
+        ",".join(entity_id for entity_id, _ in sources),
+        start.replace(minute=0, second=0, microsecond=0),
+        last,
+        include_last_hour=include_last_hour,
+    )
+
+
+def _fuel_comparison_urls(hass: HomeAssistant) -> dict[str, str | None]:
+    """Compare active vehicle sensors with measurements for the same calculated field."""
+    vehicles = [
+        (entry.runtime_data.entity_ids, entry.runtime_data.readings)
+        for entry in hass.config_entries.async_loaded_entries(DOMAIN)
+        if not entry.disabled_by
+        and isinstance(entry.runtime_data, FuelMeter)
+        and entry.runtime_data.latest_reading is not None
+    ]
+    if len(vehicles) < 2:
+        return {}
+
+    registry = er.async_get(hass)
+    urls = {}
+    for field in _FUEL_COMPARISON_FIELDS:
+        sources = []
+        for entity_ids, rows in vehicles:
+            if (entity_id := entity_ids.get(field)) is None:
+                continue
+            if (entry := registry.async_get(entity_id)) is not None and entry.disabled:
+                continue
+            # An initial odometer reading alone only supplies a zero baseline.
+            if any(
+                row.liters is not None and getattr(row, field) is not None
+                for row in reversed(rows)
+            ):
+                sources.append((entity_id, rows))
+        if len(sources) >= 2:
+            urls[field] = _fuel_history_url(field, sources)
+    return urls
+
+
 def _meter_payload(
-    meter: ManualEnergyMetering | FuelMeter, requested_page: int | None = None
+    meter: ManualEnergyMetering | FuelMeter,
+    requested_page: int | None = None,
+    *,
+    hass: HomeAssistant | None = None,
 ) -> dict[str, Any]:
     """Serialize a page of refuelings or meter readings with their history links."""
     all_readings = meter.readings
@@ -160,8 +226,6 @@ def _meter_payload(
     last_timestamp = all_readings[-1].timestamp if all_readings else None
     readings, page, page_count = paginate_readings(all_readings, requested_page)
     if isinstance(meter, FuelMeter):
-        if first_timestamp is not None and last_timestamp is not None:
-            first_timestamp = first_timestamp.replace(minute=0, second=0, microsecond=0)
         return {
             "name": meter.name,
             CONF_METER_TYPE: meter.meter_type,
@@ -174,15 +238,12 @@ def _meter_payload(
             "is_latest_page": page == 1,
             "readings": [item.as_dict() for item in readings],
             "history_urls": {
-                field: _statistics_history_url(
-                    entity_id,
-                    first_timestamp,
-                    last_timestamp,
-                    include_last_hour=field == "fuel_type"
-                    or has_isolated_endpoint(all_readings, field),
+                field: _fuel_history_url(
+                    field, [(entity_id, all_readings)] if all_readings else []
                 )
                 for field, entity_id in meter.entity_ids.items()
             },
+            "comparison_history_urls": _fuel_comparison_urls(hass) if hass else {},
         }
     converted_unit = meter.converted_statistics_unit
     secondary_units = meter.secondary_units
@@ -332,7 +393,7 @@ def websocket_list_readings(
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
     connection.send_result(
-        msg["id"], _meter_payload(meter, msg.get("page"))
+        msg["id"], _meter_payload(meter, msg.get("page"), hass=hass)
     )
 
 
@@ -557,7 +618,7 @@ async def websocket_add_reading(
         _send_reading_error(connection, msg, err)
         return
     connection.send_result(
-        msg["id"], _meter_payload(meter, msg.get("page"))
+        msg["id"], _meter_payload(meter, msg.get("page"), hass=hass)
     )
 
 
@@ -591,7 +652,7 @@ async def websocket_update_reading(
         _send_reading_error(connection, msg, err)
         return
     connection.send_result(
-        msg["id"], _meter_payload(meter, msg.get("page"))
+        msg["id"], _meter_payload(meter, msg.get("page"), hass=hass)
     )
 
 
@@ -619,7 +680,7 @@ async def websocket_delete_reading(
         _send_reading_error(connection, msg, err)
         return
     connection.send_result(
-        msg["id"], _meter_payload(meter, msg.get("page"))
+        msg["id"], _meter_payload(meter, msg.get("page"), hass=hass)
     )
 
 

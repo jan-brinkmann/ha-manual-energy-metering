@@ -42,6 +42,7 @@ const TRANSLATIONS = {
     energyStatistic: "Energy Dashboard statistic",
     openConsumptionHistory: "Open consumption history",
     openCumulativeHistory: "Open cumulative consumption history",
+    compareVehicles: "Compare vehicles",
     newReading: "Add a new meter reading",
     editReading: "Edit meter reading",
     dateTime: "Reading date and time",
@@ -182,6 +183,7 @@ const TRANSLATIONS = {
     energyStatistic: "Statistik für das Energy Dashboard",
     openConsumptionHistory: "Verbrauchsverlauf öffnen",
     openCumulativeHistory: "Kumulierten Verbrauch öffnen",
+    compareVehicles: "Fahrzeuge vergleichen",
     newReading: "Neuen Zählerstand eintragen",
     editReading: "Zählerstand bearbeiten",
     dateTime: "Ablesedatum und Uhrzeit",
@@ -2623,24 +2625,47 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Render grouped vehicle history links or utility statistics and secondary units.
+   * Group the available history links by receipt, total and average measurements.
+   *
+   * @param {object} urls History URLs keyed by vehicle sensor field.
+   * @returns {string} Linked rows or an empty string.
+   */
+  _renderFuelHistoryRows(urls) {
+    const t = this._t;
+    return FUEL_HISTORY_GROUPS.map((fields) => {
+      const links = fields
+        .filter((field) => urls[field])
+        .map((field) =>
+          `<a href="${this._escapeAttribute(urls[field])}">${this._escape(t[field])}</a>`
+        );
+      return links.length
+        ? `<div class="statistic-reference fuel-history-row">${links.join("")}</div>`
+        : "";
+    }).join("");
+  }
+
+  /**
+   * Render vehicle histories and comparisons or utility statistics and secondary units.
    *
    * @returns {string} Reference HTML or an empty string.
    */
   _renderStatisticReferences() {
     if (this._data?.meter_type === "fuel" && this._hass?.panels?.history) {
-      const urls = this._data.history_urls;
-      const t = this._t;
-      return FUEL_HISTORY_GROUPS.map((fields) => {
-        const links = fields
-          .filter((field) => urls[field])
-          .map((field) =>
-            `<a href="${this._escapeAttribute(urls[field])}">${this._escape(t[field])}</a>`
-          );
-        return links.length
-          ? `<div class="statistic-reference fuel-history-row">${links.join("")}</div>`
-          : "";
-      }).join("");
+      const history = this._renderFuelHistoryRows(this._data.history_urls);
+      const comparison = this._renderFuelHistoryRows(
+        this._data.comparison_history_urls ?? {}
+      );
+      if (!comparison) {
+        return history;
+      }
+      const open = this.shadowRoot.querySelector(".vehicle-comparison")?.open;
+      return `
+        ${history}
+        <details class="vehicle-comparison" ${open ? "open" : ""}>
+          <summary>${this._escape(this._t.compareVehicles)}</summary>
+          ${comparison}
+        </details>
+      `;
     }
     if (!this._data?.statistic_id) {
       return "";
@@ -2821,8 +2846,8 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         overflow-wrap: anywhere;
         user-select: all;
       }
-      .secondary-entities { margin-top: 14px; }
-      .secondary-entities summary { cursor: pointer; }
+      .secondary-entities, .vehicle-comparison { margin-top: 14px; }
+      .secondary-entities summary, .vehicle-comparison summary { cursor: pointer; }
       .secondary-unit-options {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(86px, 1fr));

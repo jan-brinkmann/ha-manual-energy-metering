@@ -46,6 +46,7 @@ try:
         _meter_payload,
         websocket_card_add_reading,
         websocket_export_readings,
+        websocket_list_readings,
         websocket_update_reading,
     )
 except ModuleNotFoundError as err:
@@ -403,8 +404,14 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.hass.config_entries = Mock()
         self.hass.config_entries.async_get_entry.return_value = SimpleNamespace(
-            domain=DOMAIN, state=ConfigEntryState.LOADED, runtime_data=self.meter
+            domain=DOMAIN,
+            state=ConfigEntryState.LOADED,
+            runtime_data=self.meter,
+            disabled_by=None,
         )
+        self.hass.config_entries.async_loaded_entries.return_value = [
+            self.hass.config_entries.async_get_entry.return_value
+        ]
         connection = Mock()
         connection.user.is_admin = True
         message = {
@@ -420,6 +427,7 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         connection.send_result.assert_called_once()
         payload = connection.send_result.call_args.args[1]
         self.assertTrue(payload["readings"][-1]["initial"])
+        self.assertEqual(payload["comparison_history_urls"], {})
         restored = FuelMeter(self.hass, self.entry, "Car")
         await restored.async_load()
         start, receipt = restored.readings
@@ -912,6 +920,81 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(datetime.fromisoformat(query["end_date"][0]), expected)
         self.assertEqual(_hourly_value(meter.series("consumption"), end)["mean"], 8)
         self.assertIsNone(_hourly_value(meter.series("value"), end))
+
+    async def test_vehicle_comparison_history(self) -> None:
+        """Compare available measurements across enabled vehicles over their full history."""
+        without_cost = {
+            "distance",
+            "consumption",
+            "total_liters",
+            "total_distance",
+            "average_consumption",
+        }
+        fields = without_cost | {
+            "price_per_liter",
+            "cost_per_100km",
+            "total_amount",
+            "average_price_per_liter",
+            "average_cost_per_100km",
+        }
+        entries = []
+        end = _START + 12 * _HOUR
+        for name, start, receipt in (
+            ("car", _START + _HOUR, {**_RECEIPT, "amount": 0}),
+            ("van", _START, _RECEIPT),
+            ("bike", _START + 2 * _HOUR, {"liters": 10}),
+            ("disabled", _START - _HOUR, _RECEIPT),
+        ):
+            entry = SimpleNamespace(
+                data={**_DATA, "meter_id": name},
+                domain=DOMAIN,
+                state=ConfigEntryState.LOADED,
+                disabled_by="user" if name == "disabled" else None,
+            )
+            meter = entry.runtime_data = FuelMeter(self.hass, entry, name)
+            meter.entity_ids.update(
+                {key: f"sensor.{name}_{key}" for key in fields | {"value", "fuel_type"}}
+            )
+            await meter.async_import_readings(
+                [
+                    {"timestamp": start, "value": 1000, "initial": True},
+                    {"timestamp": end, "value": 1500, **receipt},
+                ]
+            )
+            entries.append(entry)
+        entries.append(SimpleNamespace(disabled_by=None, runtime_data=object()))
+        self.hass.config_entries = Mock()
+        self.hass.config_entries.async_get_entry.return_value = entries[0]
+        self.hass.config_entries.async_loaded_entries.return_value = entries
+        connection = Mock()
+        connection.user.is_admin = True
+        message = {"id": 1, "type": f"{DOMAIN}/readings/list", "config_entry_id": "car"}
+        with patch.object(entity_registry, "async_get") as registry:
+            registry.return_value.async_get.return_value = None
+            websocket_list_readings(self.hass, connection, message)
+            payload = connection.send_result.call_args.args[1]
+            self.assertEqual(payload["comparison_history_urls"].keys(), fields)
+            for field, url in payload["comparison_history_urls"].items():
+                query = parse_qs(urlsplit(url).query)
+                expected = [f"sensor.car_{field}", f"sensor.van_{field}"]
+                if field in without_cost:
+                    expected.append(f"sensor.bike_{field}")
+                self.assertEqual(query["entity_id"][0].split(","), expected)
+                self.assertEqual(query["start_date"], [_START.isoformat()])
+                last = end if field.startswith("total_") else end + _HOUR
+                self.assertEqual(query["end_date"], [last.isoformat()])
+            single = urlsplit(payload["history_urls"]["consumption"])
+            self.assertEqual(
+                parse_qs(single.query)["entity_id"], ["sensor.car_consumption"]
+            )
+            registry.return_value.async_get.side_effect = {
+                "sensor.van_cost_per_100km": SimpleNamespace(disabled=True)
+            }.get
+            websocket_list_readings(self.hass, connection, message)
+            self.assertNotIn(
+                "cost_per_100km",
+                connection.send_result.call_args.args[1]["comparison_history_urls"],
+            )
 
     async def test_history_gaps(self) -> None:
         """Keep zero-distance stops as boundaries for both distance-dependent measurements."""

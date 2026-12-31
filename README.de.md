@@ -255,6 +255,13 @@ wechselt zum Tankzeitpunkt. Für diesen Textsensor gilt die Aufbewahrungsdauer
 des Home-Assistant-Recorders. Die Verwaltungstabelle zeigt alle Tankvorgänge
 mit ihren genauen Zeitpunkten und den berechneten Werten.
 
+Öffne in der Fahrzeugübersicht **Fahrzeuge vergleichen** und wähle eine
+Kennzahl. Der Home-Assistant-Verlauf zeigt die Kurven aller aktiven Fahrzeuge
+mit Messwerten für diese Kennzahl im selben Diagramm. Du kannst Strecke,
+Verbrauch, Literpreis, Kosten pro 100 km sowie die Summen und Durchschnittswerte
+vergleichen. Ein Link erscheint, sobald mindestens zwei Fahrzeuge dafür
+Messwerte und einen aktivierten Sensor haben.
+
 Für Automatisierungen nutze `manual_energy_metering.add_refueling` mit
 `config_entry_id`, `timestamp`, `liters` und `trip_distance`. Mit einem vorherigen
 Kilometerstand kannst du `odometer` anstelle von `trip_distance` angeben.

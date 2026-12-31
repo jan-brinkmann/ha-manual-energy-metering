@@ -10,6 +10,7 @@ PLATFORMS = (Platform.SENSOR,)
 
 CONF_METER_ID = "meter_id"
 CONF_METER_TYPE = "meter_type"
+CONF_FINALIZED = "finalized"
 CONF_UNIT = "unit"
 CONF_CONFIG_ENTRY_ID = "config_entry_id"
 CONF_IMPORTED_READINGS = "_imported_readings"

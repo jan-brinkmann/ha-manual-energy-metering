@@ -1,6 +1,6 @@
 add_reading:
   name: Add meter reading
-  description: Add or correct a timestamped reading for a configured manual meter.
+  description: Add or correct a timestamped reading for a meter that has not been finalized.
   fields:
     config_entry_id:
       name: Meter
@@ -89,7 +89,7 @@ add_refueling:
 
 delete_reading:
   name: Delete meter reading
-  description: Delete a meter reading or refueling and update the affected history.
+  description: Delete a reading from an active meter or a vehicle refueling and update the affected history.
   fields:
     config_entry_id:
       name: Meter

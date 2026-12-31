@@ -35,6 +35,7 @@ from .const import (
     ATTR_TIMESTAMP,
     ATTR_VALUE,
     ATTR_VISION_CONFIGURED,
+    CONF_FINALIZED,
     CONF_METER_TYPE,
     CONF_VISION_API_URL,
     CONF_VISION_COMPRESS_IMAGE,
@@ -200,6 +201,7 @@ class ManualEnergyMeteringSensor(SensorEntity):
         latest = self._meter.latest_reading
         return {
             CONF_METER_TYPE: self._meter.meter_type,
+            CONF_FINALIZED: self._meter.finalized,
             ATTR_METER_UNIT: self._meter.unit,
             ATTR_READING_COUNT: len(self._meter.readings),
             ATTR_LAST_READING: latest.value if latest else None,

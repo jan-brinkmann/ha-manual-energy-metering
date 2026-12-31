@@ -26,6 +26,7 @@ from homeassistant.helpers.selector import (
 from .const import (
     CONF_CLEAR_VISION_API_TOKEN,
     CONF_CSV_CONTENT,
+    CONF_FINALIZED,
     CONF_IMPORTED_READINGS,
     CONF_IMPORTED_STATISTICS,
     CONF_METER_ID,
@@ -464,7 +465,7 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Route vehicle imports and renames or update a utility meter's settings."""
+        """Route vehicle changes or update a utility meter's settings and finalization."""
         entry = self._get_reconfigure_entry()
         if entry.data[CONF_METER_TYPE] == METER_TYPE_FUEL:
             return await self.async_step_vehicle(user_input)
@@ -472,6 +473,9 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             updates = _normalize_vision_input(user_input)
+            updates[CONF_FINALIZED] = user_input.get(
+                CONF_FINALIZED, entry.data.get(CONF_FINALIZED, False)
+            )
             if user_input.get(CONF_CLEAR_VISION_API_TOKEN, False):
                 updates[CONF_VISION_API_TOKEN] = ""
             elif not updates[CONF_VISION_API_TOKEN]:
@@ -509,6 +513,13 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
         if is_gas:
             gas_defaults = dict(entry.data) if "base" in errors else defaults
             schema = schema.extend(_gas_conversion_fields(gas_defaults))
+        schema = schema.extend(
+            {
+                vol.Optional(
+                    CONF_FINALIZED, default=defaults.get(CONF_FINALIZED, False)
+                ): bool
+            }
+        )
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=schema,

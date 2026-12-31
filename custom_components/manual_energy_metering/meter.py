@@ -31,6 +31,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_FINALIZED,
     CONF_METER_ID,
     CONF_METER_TYPE,
     CONF_UNIT,
@@ -204,6 +205,9 @@ class BaseMeter(ReadingHistory[_ReadingT]):
         async with self._lock:
             return
 
+    def _require_active(self) -> None:
+        """Check write permission under the lock. Vehicles always allow edits."""
+
     async def async_add_reading(
         self, value: Any, timestamp: Any, *, fields: dict[str, Any] | None = None
     ) -> _ReadingT:
@@ -211,6 +215,7 @@ class BaseMeter(ReadingHistory[_ReadingT]):
         reading = self._make_reading(value, timestamp, fields)
 
         async with self._lock:
+            self._require_active()
             try:
                 updated = upsert_reading(self._readings, reading)
             except ValueError as err:
@@ -228,6 +233,7 @@ class BaseMeter(ReadingHistory[_ReadingT]):
 
         async with self._lock:
             reading = self._make_replacement(original, value, timestamp, fields)
+            self._require_active()
             try:
                 updated, _ = replace_reading(
                     self._readings, original, reading
@@ -252,6 +258,7 @@ class BaseMeter(ReadingHistory[_ReadingT]):
         normalized_timestamp = self._normalize_timestamp(timestamp)
 
         async with self._lock:
+            self._require_active()
             try:
                 updated, deleted = remove_reading(
                     self._readings, normalized_timestamp
@@ -347,6 +354,18 @@ class ManualEnergyMetering(BaseMeter[Reading]):
         self.async_update_secondary_sensor: (
             Callable[[str, bool], Awaitable[None]] | None
         ) = None
+
+    @property
+    def finalized(self) -> bool:
+        """Read the current entry setting, including changes pending a reload."""
+        return self.entry.data.get(CONF_FINALIZED, False)
+
+    def _require_active(self) -> None:
+        """Raise ReadingError before changing readings or adding a secondary unit."""
+        if self.finalized:
+            raise ReadingError(
+                "meter_finalized", "This meter has been finalized."
+            )
 
     @property
     def statistic_id(self) -> str:
@@ -595,12 +614,14 @@ class ManualEnergyMetering(BaseMeter[Reading]):
         await self.async_set_secondary_unit(unit, enabled)
 
     async def async_set_secondary_unit(self, unit: str, enabled: bool) -> None:
-        """Persist a unit selection and add or remove its statistic and sensor."""
+        """Add or remove a secondary unit, rejecting additions after finalization."""
         if unit not in self.available_secondary_units:
             raise ReadingError(
                 "invalid_secondary_unit", "Invalid secondary meter unit."
             )
         async with self._lock:
+            if enabled:
+                self._require_active()
             if self._secondary_statistics.get(unit, False) == enabled:
                 if self.async_update_secondary_sensor is not None:
                     await self.async_update_secondary_sensor(unit, enabled)
@@ -891,7 +912,7 @@ class ManualEnergyMetering(BaseMeter[Reading]):
         items: list[dict[str, Any]],
         statistics_import: dict[str, Any] | None = None,
     ) -> None:
-        """Persist a complete, validated set of readings for a new meter."""
+        """Initialize an empty, active meter with a validated set of readings."""
         imported = [
             Reading(
                 timestamp=self._normalize_timestamp(item.get("timestamp")),
@@ -905,6 +926,7 @@ class ManualEnergyMetering(BaseMeter[Reading]):
             raise ReadingError("invalid_import", str(err)) from err
 
         async with self._lock:
+            self._require_active()
             if self._readings:
                 raise ReadingError(
                     "invalid_import",

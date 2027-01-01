@@ -31,6 +31,7 @@ try:
         ConfigEntryState,
     )
     from homeassistant.core import HomeAssistant
+    from homeassistant.exceptions import ServiceValidationError
     from homeassistant.helpers import device_registry, entity_platform, entity_registry
     from sqlalchemy import select
 
@@ -355,7 +356,7 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(restored.latest_reading.average_cost_per_100km)
 
     async def test_vehicle_csv_download_and_reimport(self) -> None:
-        """Export every page and preserve saved seconds when reimporting a timed CSV."""
+        """Export a finalized vehicle and preserve saved seconds after reopening it."""
         self.hass.config_entries = Mock()
         self.hass.config_entries.async_get_entry.return_value = SimpleNamespace(
             domain=DOMAIN, state=ConfigEntryState.LOADED, runtime_data=self.meter
@@ -366,7 +367,9 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
                 _START + timedelta(days=index, hours=18, minutes=47, seconds=23),
                 fields={**_RECEIPT, "trip_distance": 100, "full_tank": True},
             )
+        self.entry.data = {**_DATA, "finalized": True}
         payload = _meter_payload(self.meter)
+        self.assertIs(payload["finalized"], True)
         self.assertEqual(payload["available_units"], ("km",))
         self.assertLess(len(payload["readings"]), 12)
         connection = Mock()
@@ -392,6 +395,11 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(exported_row.timestamp, saved.timestamp.replace(second=0))
             self.assertEqual(exported_row.fuel_type, saved.fuel_type)
         items = [row.as_dict(derived=False) for row in rows]
+        with self.assertRaises(ReadingError) as raised:
+            await self.meter.async_import_readings(items)
+        self.assertEqual(raised.exception.translation_key, "meter_finalized")
+        self.assertEqual(self.meter.readings, before)
+        self.entry.data = {**_DATA, "finalized": False}
         self.assertEqual(
             await self.meter.async_import_readings(items),
             {"added": 0, "updated": 0, "unchanged": 12},
@@ -459,7 +467,7 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.readings, (start, receipt))
 
     async def test_refueling_action(self) -> None:
-        """Submit and correct a receipt through the registered Home Assistant action."""
+        """Submit and correct receipts, then check that finalization blocks actions."""
         self.hass.http = Mock()
         self.hass.config_entries = Mock()
         self.hass.config_entries.async_get_entry.return_value = SimpleNamespace(
@@ -510,6 +518,39 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(self.meter.latest_reading.full_tank)
         self.assertIsNone(self.meter.latest_reading.consumption)
+        before = self.meter.readings
+        self.entry.data = {**_DATA, "finalized": True}
+        for service, values in (
+            ("add_refueling", {**data, "amount": 30}),
+            ("delete_reading", {"config_entry_id": "car", "timestamp": data["timestamp"]}),
+        ):
+            with self.assertRaises(ServiceValidationError) as raised:
+                await self.hass.services.async_call(DOMAIN, service, values, blocking=True)
+            self.assertEqual(raised.exception.translation_key, "meter_finalized")
+        self.assertEqual(self.meter.readings, before)
+
+    async def test_finalized_vehicle_blocks_writes(self) -> None:
+        """Reject direct writes and CSV enrichment until the vehicle is reopened."""
+        fields = {"liters": 20, "trip_distance": 250}
+        await self.meter.async_add_reading(1000, _START, fields=fields)
+        before = self.meter.readings
+        self.entry.data = {**_DATA, "finalized": True}
+        for operation in (
+            self.meter.async_add_reading(1250, _START + _HOUR, fields=fields),
+            self.meter.async_update_reading(
+                _START, 1000, _START, fields={**fields, "amount": 30}
+            ),
+            self.meter.async_import_readings(
+                [{"timestamp": _START, "value": 1000, **fields, "amount": 30}]
+            ),
+        ):
+            with self.assertRaises(ReadingError) as raised:
+                await operation
+            self.assertEqual(raised.exception.translation_key, "meter_finalized")
+        self.assertEqual(self.meter.readings, before)
+        self.entry.data = {**_DATA, "finalized": False}
+        await self.meter.async_delete_reading(_START)
+        self.assertEqual(self.meter.readings, ())
 
     async def test_interpolation(self) -> None:
         """Interpolate independently across rising and falling values and hold fuel types."""
@@ -935,15 +976,19 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(_hourly_value(meter.series("value"), end))
 
     async def test_vehicle_comparison_history(self) -> None:
-        """Compare available measurements across enabled vehicles over their full history."""
-        without_cost = {
+        """Compare all 14 sensors, excluding unavailable values and disabled entities."""
+        without_price_or_type = {
+            "value",
             "distance",
+            "liters",
             "consumption",
             "total_liters",
             "total_distance",
             "average_consumption",
         }
-        fields = without_cost | {
+        fields = without_price_or_type | {
+            "amount",
+            "fuel_type",
             "price_per_liter",
             "cost_per_100km",
             "total_amount",
@@ -956,6 +1001,7 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             ("car", _START + _HOUR, {**_RECEIPT, "amount": 0}),
             ("van", _START, _RECEIPT),
             ("bike", _START + 2 * _HOUR, {"liters": 10}),
+            ("initial", _START + 3 * _HOUR, None),
             ("disabled", _START - _HOUR, _RECEIPT),
         ):
             entry = SimpleNamespace(
@@ -966,14 +1012,12 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             )
             meter = entry.runtime_data = FuelMeter(self.hass, entry, name)
             meter.entity_ids.update(
-                {key: f"sensor.{name}_{key}" for key in fields | {"value", "fuel_type"}}
+                {key: f"sensor.{name}_{key}" for key in fields}
             )
-            await meter.async_import_readings(
-                [
-                    {"timestamp": start, "value": 1000, "initial": True},
-                    {"timestamp": end, "value": 1500, **receipt},
-                ]
-            )
+            readings = [{"timestamp": start, "value": 1000, "initial": True}]
+            if receipt is not None:
+                readings.append({"timestamp": end, "value": 1500, **receipt})
+            await meter.async_import_readings(readings)
             entries.append(entry)
         entries.append(SimpleNamespace(disabled_by=None, runtime_data=object()))
         self.hass.config_entries = Mock()
@@ -990,24 +1034,25 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             for field, url in payload["comparison_history_urls"].items():
                 query = parse_qs(urlsplit(url).query)
                 expected = [f"sensor.car_{field}", f"sensor.van_{field}"]
-                if field in without_cost:
+                if field in without_price_or_type:
                     expected.append(f"sensor.bike_{field}")
+                if field == "value":
+                    expected.append("sensor.initial_value")
                 self.assertEqual(query["entity_id"][0].split(","), expected)
                 self.assertEqual(query["start_date"], [_START.isoformat()])
-                last = end if field.startswith("total_") else end + _HOUR
+                last = end if field == "value" or field.startswith("total_") else end + _HOUR
                 self.assertEqual(query["end_date"], [last.isoformat()])
             single = urlsplit(payload["history_urls"]["consumption"])
             self.assertEqual(
                 parse_qs(single.query)["entity_id"], ["sensor.car_consumption"]
             )
             registry.return_value.async_get.side_effect = {
-                "sensor.van_cost_per_100km": SimpleNamespace(disabled=True)
+                "sensor.van_cost_per_100km": SimpleNamespace(disabled=True),
+                "sensor.van_fuel_type": SimpleNamespace(disabled=True),
             }.get
             websocket_list_readings(self.hass, connection, message)
-            self.assertNotIn(
-                "cost_per_100km",
-                connection.send_result.call_args.args[1]["comparison_history_urls"],
-            )
+            links = connection.send_result.call_args.args[1]["comparison_history_urls"]
+            self.assertEqual(links.keys(), fields - {"cost_per_100km", "fuel_type"})
 
     async def test_combined_history_closes_only_the_same_vehicle(self) -> None:
         """Interleaved purchases share totals but only their own full tank closes a group."""
@@ -1269,12 +1314,33 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
 
         before = await recorder.async_add_executor_job(recorded_ids)
         self.assertEqual(len(before), 4)
+        hass.config_entries.async_update_entry(
+            entries[0], data={**entries[0].data, "finalized": True}
+        )
         await asyncio.gather(
             *(hass.config_entries.async_reload(entry.entry_id) for entry in entries)
         )
         self.assertEqual(await history(), stats)
         self.assertEqual(await recorder.async_add_executor_job(recorded_ids), before)
         car, van = (entry.runtime_data for entry in entries)
+        self.assertTrue(hass.states.get(car.entity_ids["value"]).attributes["finalized"])
+        self.assertFalse(hass.states.get(van.entity_ids["value"]).attributes["finalized"])
+        self.assertEqual(_meter_payload(car, hass=hass)["fleet_history_urls"], links)
+        websocket_card_add_reading(
+            hass,
+            connection,
+            {
+                "id": 2,
+                "type": f"{DOMAIN}/card/add",
+                "entity_id": car.entity_ids["value"],
+                "timestamp": (end + _HOUR).isoformat(),
+                "value": 1300,
+                "liters": 10,
+            },
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        self.assertEqual(connection.send_error.call_args.args[1], "meter_finalized")
+        self.assertEqual(car.latest_reading.timestamp, end)
         await van.async_update_reading(
             _START,
             500,
@@ -1283,6 +1349,12 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         )
         stats = await history()
         self.assertEqual([row["state"] for row in stats[volume]], [50, 60])
+        hass.config_entries.async_update_entry(
+            entries[0], data={**entries[0].data, "finalized": False}
+        )
+        await hass.config_entries.async_reload(entries[0].entry_id)
+        car = entries[0].runtime_data
+        self.assertFalse(hass.states.get(car.entity_ids["value"]).attributes["finalized"])
         await car.async_delete_reading(end)
         stats = await history()
         self.assertEqual([row["state"] for row in stats[volume]], [40])

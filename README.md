@@ -194,6 +194,14 @@ Use the vehicle's gear icon to add, edit or delete refuelings. To enter a
 refueling on your dashboard, select the vehicle's odometer in the
 **Manual Energy Metering** card.
 
+Open **Reconfigure** for the vehicle, turn on **Finalize vehicle** and save.
+The vehicle overview and dashboard card hide the entry form. Finalization
+blocks adding, editing, deleting and importing refuelings, including changes
+through automations. You can still view the history and export refuelings as
+CSV. As long as the vehicle is enabled in Home Assistant, its data remains
+part of vehicle comparisons and fleet statistics. Turn off **Finalize vehicle**
+and save to allow changes again.
+
 Enter the date, time, trip distance and liters added. If the previous entry
 has an odometer reading, you can enter the current reading to calculate the
 trip distance. Manually entered distances take precedence. Inserting, editing
@@ -251,11 +259,11 @@ calculated values.
 
 With at least two enabled vehicles, the vehicle overview shows available
 history links under **Compare vehicles** and **All vehicles combined**.
-Open **Compare vehicles** and select a measurement.
-Home Assistant History plots all enabled vehicles with data for that measurement
-on the same chart. You can compare distance, consumption, price per liter,
+Under **Compare vehicles**, you can compare all 14 sensors, including odometer,
+distance, fuel volume, receipt total, fuel type, consumption, price per liter,
 cost per 100 km, running totals and averages. Each link appears once at least
-two vehicles have data and an enabled sensor for that measurement.
+two enabled vehicles have data and an enabled sensor for that measurement.
+Home Assistant History shows those vehicles together.
 
 The first enabled vehicle creates six shared sensors. Search for **All vehicles**
 under **Settings → Devices & services → Entities** to find total fuel volume (L),

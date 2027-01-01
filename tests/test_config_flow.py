@@ -144,6 +144,37 @@ class MeterConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.entry.runtime_data.name, "My car")
             self.assertEqual(self.entry.runtime_data.readings, meter.readings)
 
+    async def test_vehicle_finalization_is_reversible(self) -> None:
+        """Hide imports while locked and require a separate save to change the lock."""
+        self.entries.async_update_entry(
+            self.entry,
+            title="Car",
+            data={"name": "Car", "meter_type": "fuel", "meter_id": "meter", "unit": "km"},
+        )
+        form = await self._open_form()
+        self.assertIs(_form_value(form, "finalized"), False)
+        self.assertIn("fuel_csv", form["data_schema"].schema)
+        with patch(
+            "custom_components.manual_energy_metering.config_flow.read_uploaded_fuel_csv"
+        ) as read_csv:
+            form = await self.entries.flow.async_configure(
+                form["flow_id"],
+                {"name": "Car", "fuel_csv": uuid4().hex, "finalized": True},
+            )
+            self.assertEqual(form["errors"], {"base": "vehicle_finalized"})
+            read_csv.assert_not_called()
+        self.assertFalse(self.entry.data.get("finalized", False))
+        for finalized in (True, False):
+            result = await self.entries.flow.async_configure(
+                form["flow_id"], {"name": "Car", "finalized": finalized}
+            )
+            self.assertEqual(result["reason"], "reconfigure_successful")
+            self.assertIs(self.entry.data["finalized"], finalized)
+            form = await self._open_form()
+            self.assertIs(_form_value(form, "finalized"), finalized)
+            self.assertEqual("fuel_csv" in form["data_schema"].schema, not finalized)
+        self.assertEqual(self.reload_entry.call_count, 2)
+
     async def test_vehicle_csv_import(self) -> None:
         """Retry an invalid upload and preserve a corrected time during CSV enrichment."""
         uploads = self.hass.data["file_upload"] = FileUploadData(

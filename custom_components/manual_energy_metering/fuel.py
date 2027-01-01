@@ -646,12 +646,15 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
     async def async_import_readings(
         self, items: list[dict[str, Any]]
     ) -> dict[str, int]:
-        """Merge a vehicle export under the write lock and report added and enriched rows."""
+        """Merge a vehicle export, rejecting imports into a finalized vehicle."""
         async with self._lock:
+            self._require_active()
             readings, counts = await self.hass.async_add_executor_job(
                 self._merge_readings, items
             )
             if counts["added"] or counts["updated"]:
+                # The vehicle may have been finalized while the CSV was being merged.
+                self._require_active()
                 await self._async_store_readings(readings)
             return counts
 

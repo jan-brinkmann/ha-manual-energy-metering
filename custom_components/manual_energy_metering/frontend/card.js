@@ -537,11 +537,11 @@ class ManualEnergyMeteringCard extends HTMLElement {
    * @returns {number} Suggested card height in Lovelace rows.
    */
   getCardSize() {
-    if (this._isFuel) {
-      return 10;
-    }
     if (this._stateData().finalized) {
       return 3;
+    }
+    if (this._isFuel) {
+      return 10;
     }
     if (!this._config?.show_photo_buttons) {
       return 7;
@@ -894,7 +894,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
 
     const form = this.shadowRoot.querySelector("#reading-form");
     form?.addEventListener("submit", (event) => this._submit(event));
-    if (this._isFuel) {
+    if (form && this._isFuel) {
       form.addEventListener("input", (event) => {
         const input = event.target;
         this._fuelDraft[input.id] = input.type === "checkbox" ? input.checked : input.value;

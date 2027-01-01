@@ -205,8 +205,17 @@ class BaseMeter(ReadingHistory[_ReadingT]):
         async with self._lock:
             return
 
+    @property
+    def finalized(self) -> bool:
+        """Read the current entry setting, including changes pending a reload."""
+        return self.entry.data.get(CONF_FINALIZED, False)
+
     def _require_active(self) -> None:
-        """Check write permission under the lock. Vehicles always allow edits."""
+        """Raise ReadingError before changing readings or adding a secondary unit."""
+        if self.finalized:
+            raise ReadingError(
+                "meter_finalized", "This meter has been finalized."
+            )
 
     async def async_add_reading(
         self, value: Any, timestamp: Any, *, fields: dict[str, Any] | None = None
@@ -354,18 +363,6 @@ class ManualEnergyMetering(BaseMeter[Reading]):
         self.async_update_secondary_sensor: (
             Callable[[str, bool], Awaitable[None]] | None
         ) = None
-
-    @property
-    def finalized(self) -> bool:
-        """Read the current entry setting, including changes pending a reload."""
-        return self.entry.data.get(CONF_FINALIZED, False)
-
-    def _require_active(self) -> None:
-        """Raise ReadingError before changing readings or adding a secondary unit."""
-        if self.finalized:
-            raise ReadingError(
-                "meter_finalized", "This meter has been finalized."
-            )
 
     @property
     def statistic_id(self) -> str:

@@ -27,7 +27,7 @@ add_reading:
 
 add_refueling:
   name: Add refueling
-  description: Record or correct a vehicle's refueling at the specified time.
+  description: Record or correct a refueling for a vehicle that has not been finalized.
   fields:
     config_entry_id:
       name: Vehicle
@@ -89,7 +89,7 @@ add_refueling:
 
 delete_reading:
   name: Delete meter reading
-  description: Delete a reading from an active meter or a vehicle refueling and update the affected history.
+  description: Delete a reading or refueling from an active entry and update the affected history.
   fields:
     config_entry_id:
       name: Meter

@@ -143,13 +143,14 @@
       },
       "vehicle": {
         "title": "Fahrzeug konfigurieren",
-        "description": "Lade eine CSV-Datei hoch, um Tankvorgänge hinzuzufügen und fehlende Angaben zu ergänzen. Vorhandene Werte und Uhrzeiten bleiben erhalten.",
         "data": {
           "name": "Name",
+          "finalized": "Fahrzeug finalisieren",
           "fuel_csv": "CSV-Datei (optional)"
         },
         "data_description": {
-          "fuel_csv": "UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ, Uhrzeit in Bemerkung als HH:MM und Kosten in EUR."
+          "finalized": "Sperrt das Hinzufügen, Bearbeiten, Löschen und Importieren von Tankvorgängen. Schalte die Option aus und speichere, um die Sperre aufzuheben.",
+          "fuel_csv": "Fügt Tankvorgänge hinzu und ergänzt fehlende Angaben. Vorhandene Werte und Uhrzeiten bleiben erhalten. Verwende UTF-8, Semikolon als Trennzeichen, Datum im Format TT.MM.JJJJ, Uhrzeit in Bemerkung als HH:MM und Kosten in EUR."
         }
       },
       "fuel_import": {
@@ -169,6 +170,7 @@
       "invalid_gas_conversion": "Gib für Brennwert und Zustandszahl positive, endliche Zahlen ein.",
       "fuel_csv_header": "Die CSV benötigt die Spalten Datum, Spritmenge und mindestens eine der Spalten Teil-Km oder Km-Stand.",
       "fuel_csv_unavailable": "Lade das Fahrzeug in Home Assistant, bevor du Tankvorgänge importierst.",
+      "vehicle_finalized": "Schalte „Fahrzeug finalisieren“ aus und speichere, bevor du Tankvorgänge importierst.",
       "fuel_csv_ambiguous": "Die Zuordnung ist mehrdeutig. Ergänze die Tageskilometer oder prüfe die Kilometerstände der Tankvorgänge am selben Tag.",
       "fuel_history_too_long": "Zwischen dem ersten und dem letzten Eintrag dürfen höchstens 100 Jahre liegen. Prüfe beide Datumsangaben.",
       "fuel_csv_invalid": "Prüfe Datum, Uhrzeit, Werte und Spaltenzahl in Zeile {line}.",
@@ -238,7 +240,7 @@
   "services": {
     "add_refueling": {
       "name": "Tankvorgang hinzufügen",
-      "description": "Erfasst oder korrigiert einen Tankvorgang zum angegebenen Zeitpunkt.",
+      "description": "Erfasst oder korrigiert einen Tankvorgang. Bei finalisierten Fahrzeugen ist die Bearbeitung gesperrt.",
       "fields": {
         "config_entry_id": {
           "name": "Fahrzeug"

@@ -204,6 +204,15 @@ hochladen. Lass das Feld leer, wenn du mit einem leeren Fahrzeug starten möchte
 bearbeiten und löschen. Für die Eingabe auf dem Dashboard wählst du in der
 Karte **Manuelle Energiemessung** den Kilometerstand des Fahrzeugs aus.
 
+Öffne beim Fahrzeug **Neu konfigurieren**, aktiviere **Fahrzeug finalisieren**
+und speichere. Die Fahrzeugübersicht und die Dashboard-Karte blenden die
+Eingabe aus. Die Sperre gilt für das Hinzufügen, Bearbeiten und Löschen von
+Tankvorgängen, auch über Automatisierungen und den CSV-Import. Du kannst
+weiterhin den Verlauf ansehen und die Tankvorgänge als CSV exportieren.
+Solange das Fahrzeug in Home Assistant aktiviert ist, fließen seine Daten
+in die Vergleiche und gemeinsamen Statistiken ein. Schalte **Fahrzeug
+finalisieren** wieder aus und speichere, um die Bearbeitung freizugeben.
+
 Gib Datum und Uhrzeit, die Tageskilometer und die getankte Menge in Litern ein.
 Wenn der vorherige Eintrag einen Kilometerstand enthält, genügt der aktuelle
 Kilometerstand für die Berechnung der Strecke. Manuell eingetragene Tageskilometer
@@ -266,12 +275,12 @@ mit ihren genauen Zeitpunkten und den berechneten Werten.
 
 Ab zwei aktiven Fahrzeugen zeigt die Fahrzeugübersicht die verfügbaren
 Verlaufslinks unter **Fahrzeuge vergleichen** und **Alle Fahrzeuge zusammen**.
-Öffne **Fahrzeuge vergleichen** und wähle eine
-Kennzahl. Der Home-Assistant-Verlauf zeigt die Kurven aller aktiven Fahrzeuge
-mit Messwerten für diese Kennzahl im selben Diagramm. Du kannst Strecke,
-Verbrauch, Literpreis, Kosten pro 100 km sowie die Summen und Durchschnittswerte
-vergleichen. Ein Link erscheint, sobald mindestens zwei Fahrzeuge dafür
-Messwerte und einen aktivierten Sensor haben.
+Unter **Fahrzeuge vergleichen** kannst du alle 14 Sensoren vergleichen.
+Dazu gehören Kilometerstand, Strecke, getankte Menge, Rechnungsbetrag,
+Kraftstoffart, Verbrauch, Literpreis, Kosten pro 100 km sowie die Summen
+und Durchschnittswerte. Ein Link erscheint, sobald mindestens zwei aktive
+Fahrzeuge dafür Messwerte und jeweils einen aktivierten Sensor haben.
+Der Home-Assistant-Verlauf zeigt die Werte dieser Fahrzeuge gemeinsam an.
 
 Beim ersten aktiven Fahrzeug legt die Integration einmalig sechs gemeinsame
 Sensoren an. Suche unter **Einstellungen → Geräte & Dienste → Entitäten** nach

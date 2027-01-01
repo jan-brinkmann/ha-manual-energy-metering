@@ -46,6 +46,7 @@ from .fuel import FLEET_FIELDS, FUEL_FIELDS, FuelMeter, FuelReading
 from .fuel_csv import export_fuel_csv
 from .fuel_fleet import DATA_FLEET, active_vehicles
 from .fuel_history import has_isolated_endpoint
+from .fuel_sensor import FUEL_SENSORS
 from .interpolation import ONE_HOUR, hourly_consumption, paginate_readings
 from .meter import ManualEnergyMetering, ReadingError
 from .statistics_export import (
@@ -69,13 +70,6 @@ _REFUELING_FIELDS = {
     vol.Optional(key): bool if key == "full_tank" else vol.Any(None, int, float, str)
     for key in FUEL_FIELDS
 }
-_CALCULATED_FUEL_FIELDS = (
-    "distance",
-    "consumption",
-    "price_per_liter",
-    "cost_per_100km",
-    *FLEET_FIELDS,
-)
 _HISTORY_SUPPORTS_EXTERNAL_STATISTICS = AwesomeVersion(__version__) >= "2026.11.1"
 
 
@@ -184,20 +178,22 @@ def _fuel_history_url(
 def _fuel_comparison_urls(
     hass: HomeAssistant, vehicles: list[FuelMeter]
 ) -> dict[str, str | None]:
-    """Compare active vehicle sensors with measurements for the same calculated field."""
+    """Compare each measurement available on at least two enabled vehicles."""
     histories = [(meter.entity_ids, meter.readings) for meter in vehicles]
     registry = er.async_get(hass)
     urls = {}
-    for field in _CALCULATED_FUEL_FIELDS:
+    for description in FUEL_SENSORS:
+        field = description.key
         sources = []
         for entity_ids, rows in histories:
             if (entity_id := entity_ids.get(field)) is None:
                 continue
             if (entry := registry.async_get(entity_id)) is not None and entry.disabled:
                 continue
-            # An initial odometer reading alone only supplies a zero baseline.
+            # A starting odometer is a measurement, but its zero totals are baselines.
             if any(
-                row.liters is not None and getattr(row, field) is not None
+                getattr(row, field) is not None
+                and (field not in FLEET_FIELDS or row.liters is not None)
                 for row in reversed(rows)
             ):
                 sources.append((entity_id, rows))
@@ -237,6 +233,7 @@ def _meter_payload(
         return {
             "name": meter.name,
             CONF_METER_TYPE: meter.meter_type,
+            CONF_FINALIZED: meter.finalized,
             "unit": meter.unit,
             "available_units": (meter.unit,),
             "fuel_types": FUEL_TYPES,
@@ -681,7 +678,7 @@ async def websocket_update_reading(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Atomically update an active meter's reading or all fields of a refueling."""
+    """Atomically update a reading or refueling on an active entry."""
     if (meter := _meter_for_message(hass, connection, msg)) is None:
         return
     try:

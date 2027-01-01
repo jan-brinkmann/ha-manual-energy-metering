@@ -31,6 +31,7 @@ from .const import (
     ATTR_METER_UNIT,
     ATTR_READING_COUNT,
     ATTR_RECENT_READINGS,
+    CONF_FINALIZED,
     CONF_METER_TYPE,
     DOMAIN,
     FUEL_TYPES,
@@ -210,13 +211,14 @@ class FuelSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict | None:
-        """Expose recent receipts and available fuel suggestions only on an odometer."""
+        """Expose vehicle status, recent receipts and fuel suggestions on the odometer."""
         if self._field != "value" or not isinstance(self._meter, FuelMeter):
             return None
         latest = self._meter.latest_reading
         readings = self._meter.readings
         return {
             CONF_METER_TYPE: self._meter.meter_type,
+            CONF_FINALIZED: self._meter.finalized,
             ATTR_METER_UNIT: self._meter.unit,
             ATTR_READING_COUNT: len(readings),
             ATTR_LAST_READING: latest.value if latest else None,

@@ -18,6 +18,7 @@ const fuelLabels = {
     updated: "Refueling updated.",
     deleted: "Refueling deleted.",
     confirmDelete: "Delete the refueling on {date}?",
+    meter_finalized: "This vehicle has been finalized.",
     trip: "Trip distance (km)",
     automatic: "Calculate from odometer readings",
     value: "Odometer (km)",
@@ -58,6 +59,7 @@ const fuelLabels = {
     updated: "Tankvorgang aktualisiert.",
     deleted: "Tankvorgang gelöscht.",
     confirmDelete: "Tankvorgang am {date} löschen?",
+    meter_finalized: "Dieses Fahrzeug ist finalisiert.",
     trip: "Tageskilometer (km)",
     automatic: "Automatisch aus Kilometerständen berechnen",
     value: "Kilometerstand (km)",
@@ -90,11 +92,18 @@ const fuelLabels = {
  */
 export function fuelTranslations(base, language) {
   const labels = fuelLabels[language];
-  const { invalid_refueling, non_monotonic, fuel_history_too_long } = labels;
+  const { invalid_refueling, non_monotonic, fuel_history_too_long, meter_finalized } =
+    labels;
   return {
     ...base,
     ...labels,
-    errors: { ...base.errors, invalid_refueling, non_monotonic, fuel_history_too_long },
+    errors: {
+      ...base.errors,
+      invalid_refueling,
+      non_monotonic,
+      fuel_history_too_long,
+      meter_finalized,
+    },
   };
 }
 

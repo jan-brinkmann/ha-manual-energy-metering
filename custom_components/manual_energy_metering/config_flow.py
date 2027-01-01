@@ -403,22 +403,33 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_vehicle(
         self, user_input: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Rename a vehicle or merge a CSV into its live history before applying a rename."""
+        """Rename or finalize a vehicle and restrict CSV imports to editable vehicles."""
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
         line = ""
         name = entry.title
+        finalized = entry.data.get(CONF_FINALIZED, False)
+        requested = finalized
+        file_id = None
         if user_input is not None:
             await self.async_set_unique_id(entry.unique_id)
             self._abort_if_unique_id_mismatch()
             name = user_input[CONF_NAME]
-            if not (file_id := user_input.get("fuel_csv")):
+            requested = user_input.get(CONF_FINALIZED, finalized)
+            file_id = user_input.get("fuel_csv")
+            if not file_id:
+                updates = {CONF_NAME: name}
+                if requested != finalized:
+                    updates[CONF_FINALIZED] = requested
                 return self.async_update_reload_and_abort(
                     entry,
                     title=name,
-                    data_updates={CONF_NAME: name},
+                    data_updates=updates,
                     reload_even_if_entry_is_unchanged=False,
                 )
+        if file_id and (finalized or requested):
+            errors["base"] = "vehicle_finalized"
+        elif file_id:
             try:
                 readings = await self.hass.async_add_executor_job(
                     partial(read_uploaded_fuel_csv, self.hass, file_id, existing=True)
@@ -431,11 +442,12 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["fuel_csv"] = err.code
                 line = str(err)
             except ReadingError as err:
-                errors["fuel_csv"] = (
-                    err.translation_key
-                    if err.translation_key in {"fuel_csv_ambiguous", "fuel_history_too_long"}
-                    else "fuel_csv_readings"
-                )
+                if err.translation_key == "meter_finalized":
+                    errors["base"] = "vehicle_finalized"
+                elif err.translation_key in {"fuel_csv_ambiguous", "fuel_history_too_long"}:
+                    errors["fuel_csv"] = err.translation_key
+                else:
+                    errors["fuel_csv"] = "fuel_csv_readings"
             except (ValueError, OverflowError):
                 errors["fuel_csv"] = "fuel_csv_readings"
             else:
@@ -450,14 +462,15 @@ class ManualEnergyMeteringConfigFlow(ConfigFlow, domain=DOMAIN):
                         key: str(value) for key, value in counts.items()
                     },
                 )
+        fields: dict[vol.Marker, Any] = {
+            vol.Required(CONF_NAME, default=name): str,
+            vol.Optional(CONF_FINALIZED, default=requested): bool,
+        }
+        if not finalized:
+            fields[vol.Optional("fuel_csv")] = _FUEL_CSV_SELECTOR
         return self.async_show_form(
             step_id="vehicle",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_NAME, default=name): str,
-                    vol.Optional("fuel_csv"): _FUEL_CSV_SELECTOR,
-                }
-            ),
+            data_schema=vol.Schema(fields),
             errors=errors,
             description_placeholders={"line": line},
         )

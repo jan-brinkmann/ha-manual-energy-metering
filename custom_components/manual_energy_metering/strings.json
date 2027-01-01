@@ -143,13 +143,14 @@
       },
       "vehicle": {
         "title": "Configure vehicle",
-        "description": "Upload a CSV file to add refuelings and fill in missing details. Existing values and times are preserved.",
         "data": {
           "name": "Name",
+          "finalized": "Finalize vehicle",
           "fuel_csv": "CSV file (optional)"
         },
         "data_description": {
-          "fuel_csv": "Use UTF-8, semicolons, dates in DD.MM.YYYY format, times in Bemerkung as HH:MM and costs in EUR."
+          "finalized": "Prevent adding, editing, deleting and importing refuelings. Turn this off and save to allow changes again.",
+          "fuel_csv": "Add refuelings and fill in missing details while preserving existing values and times. Use UTF-8, semicolons, dates in DD.MM.YYYY format, times in Bemerkung as HH:MM and costs in EUR."
         }
       },
       "fuel_import": {
@@ -169,6 +170,7 @@
       "invalid_gas_conversion": "Enter a positive, finite calorific value and volume correction factor.",
       "fuel_csv_header": "Include Datum, Spritmenge and either Teil-Km or Km-Stand in the CSV header.",
       "fuel_csv_unavailable": "Load the vehicle in Home Assistant before importing refuelings.",
+      "vehicle_finalized": "Turn off Finalize vehicle and save before importing refuelings.",
       "fuel_csv_ambiguous": "The match is ambiguous. Add trip distances or check the odometer readings for refuelings on the same day.",
       "fuel_history_too_long": "The first and last entries must be no more than 100 years apart. Check both dates.",
       "fuel_csv_invalid": "Check the date, time, values and column count on line {line}.",
@@ -238,7 +240,7 @@
   "services": {
     "add_refueling": {
       "name": "Add refueling",
-      "description": "Record or correct a refueling at the specified time.",
+      "description": "Record or correct a refueling for a vehicle that has not been finalized.",
       "fields": {
         "config_entry_id": {
           "name": "Vehicle"

@@ -525,6 +525,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       if (data.finalized) {
         this._editingTimestamp = undefined;
         this._formValue = "";
+        this._fuelDraft = undefined;
       }
       if (!data.available_units?.includes(this._readingsExportUnit)) {
         this._readingsExportUnit = data.unit;
@@ -572,7 +573,9 @@ class ManualEnergyMeteringPanel extends HTMLElement {
     }
     const t = this._t;
     const title = this._data?.name || t.fallbackTitle;
-    const description = this._data?.finalized ? t.errors.meter_finalized : t.description;
+    const description = this._data?.finalized
+      ? t.errors.meter_finalized
+      : this._data?.meter_type === "fuel" ? "" : t.description;
     const unit = this._data?.unit ? ` (${this._data.unit})` : "";
     const exportUnits = this._data?.available_units || [];
     const readings = this._data?.readings || [];
@@ -596,7 +599,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
             <h1>
               <span>${this._escape(title)}</span>${this._renderMeterTypeIcon()}
             </h1>
-            ${this._data?.meter_type === "fuel" ? "" : `<p>${this._escape(description)}</p>`}
+            ${description ? `<p>${this._escape(description)}</p>` : ""}
             ${this._renderStatisticReferences()}
           </div>
         </header>

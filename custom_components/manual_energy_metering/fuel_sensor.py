@@ -19,7 +19,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import UnitOfLength
+from homeassistant.const import UnitOfLength, UnitOfTime
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_track_time_interval
@@ -63,6 +63,16 @@ FUEL_SENSORS = (
         device_class=SensorDeviceClass.DISTANCE,
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=1,
+    ),
+    SensorEntityDescription(
+        key="days_since_last_refueling",
+        translation_key="days_since_last_refueling",
+        icon="mdi:calendar-clock",
+        native_unit_of_measurement=UnitOfTime.DAYS,
+        suggested_unit_of_measurement=UnitOfTime.DAYS,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
     ),
     SensorEntityDescription(
         key="liters",
@@ -138,6 +148,16 @@ FUEL_SENSORS = (
         device_class=SensorDeviceClass.DISTANCE,
         state_class=SensorStateClass.TOTAL_INCREASING,
         suggested_display_precision=1,
+    ),
+    SensorEntityDescription(
+        key="average_days_since_last_refueling",
+        translation_key="average_days_since_last_refueling",
+        icon="mdi:calendar-clock",
+        native_unit_of_measurement=UnitOfTime.DAYS,
+        suggested_unit_of_measurement=UnitOfTime.DAYS,
+        device_class=SensorDeviceClass.DURATION,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=2,
     ),
     SensorEntityDescription(
         key="average_consumption",
@@ -285,6 +305,7 @@ class FuelSensor(SensorEntity):
             unit_of_measurement=self.native_unit_of_measurement,
             unit_class={
                 SensorDeviceClass.DISTANCE: "distance",
+                SensorDeviceClass.DURATION: "duration",
                 SensorDeviceClass.VOLUME: "volume",
                 SensorDeviceClass.VOLUME_STORAGE: "volume",
             }.get(self.device_class),

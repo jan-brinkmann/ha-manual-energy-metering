@@ -47,7 +47,10 @@ try:
         export_fuel_csv,
         parse_fuel_csv,
     )
-    from custom_components.manual_energy_metering.fuel_fleet import DATA_FLEET
+    from custom_components.manual_energy_metering.fuel_fleet import (
+        DATA_FLEET,
+        _combined_history,
+    )
     from custom_components.manual_energy_metering.fuel_history import (
         _changed_hours,
         _hourly_value,
@@ -94,6 +97,8 @@ class FuelCsvTests(unittest.TestCase):
         self.assertEqual(start.timestamp, datetime(2024, 3, 30, 11, tzinfo=UTC))
         self.assertEqual(first.timestamp, datetime(2024, 3, 31, 10, tzinfo=UTC))
         self.assertEqual(second.timestamp, first.timestamp + timedelta(minutes=1))
+        self.assertIsNone(first.days_since_last_refueling)
+        self.assertAlmostEqual(second.days_since_last_refueling, 1 / 1440)
         self.assertEqual(first.fuel_type, "Diesel")
         self.assertEqual(second.fuel_type, "HVO100")
         self.assertEqual(second.total_distance, 420)
@@ -178,6 +183,95 @@ class FuelCsvTests(unittest.TestCase):
             )
         )
 
+    def test_export_only_differing_day_intervals(self) -> None:
+        """Compare full timestamps before truncating seconds and preserve explicit days."""
+        fields = {"liters": 10, "trip_distance": 100}
+        readings = FuelMeter.parse_readings([
+            {"timestamp": _START - _HOUR, "value": 1000, "initial": True},
+            {
+                "timestamp": _START + timedelta(seconds=15),
+                "days_since_last_refueling": 1,
+                **fields,
+            },
+            {
+                "timestamp": _START + timedelta(hours=36, seconds=15),
+                "days_since_last_refueling": 1.5,
+                **fields,
+            },
+            {
+                "timestamp": _START + timedelta(hours=72, seconds=45),
+                "days_since_last_refueling": 1.5,
+                **fields,
+            },
+            {
+                "timestamp": _START + timedelta(days=4),
+                "days_since_last_refueling": 0,
+                **fields,
+            },
+            {
+                "timestamp": _START + timedelta(days=5),
+                "days_since_last_refueling": 2.12345,
+                **fields,
+            },
+            {"timestamp": _START + timedelta(days=6), **fields},
+        ])
+        with patch("homeassistant.util.dt.DEFAULT_TIME_ZONE", new=UTC):
+            content = export_fuel_csv(readings)
+            restored = parse_fuel_csv(content)
+        reader = csv.DictReader(io.StringIO(content.removeprefix("\ufeff")), delimiter=";")
+        self.assertEqual(
+            [row["Bemerkung"] for row in reader],
+            [
+                "00:00 Uhr",
+                "00:00 Uhr; 2,12345 Tage seit dem letzten Tankvorgang",
+                "00:00 Uhr; 0,00 Tage seit dem letzten Tankvorgang",
+                "00:00 Uhr; 1,50 Tage seit dem letzten Tankvorgang",
+                "12:00 Uhr",
+                "00:00 Uhr; 1,00 Tag seit dem letzten Tankvorgang",
+                "23:00 Uhr",
+            ],
+        )
+        self.assertEqual(
+            [row.days_since_last_refueling for row in restored],
+            [None, 1, 1.5, 1.5, 0, 2.12345, 1],
+        )
+        self.assertEqual(
+            [row.days_automatic for row in restored[1:]], [False, True, False, False, False, True]
+        )
+
+    def test_day_intervals_in_free_text(self) -> None:
+        """Read both decimal separators, ignore unrelated text and derive missing intervals."""
+        content = (
+            "Datum;Teil-Km;Spritmenge;Bemerkung\n"
+            "01.01.2026;100;10;12:00 Uhr\n"
+            '02.01.2026;100;10;"Beleg 4711; um 18:47 Uhr getankt, 2,5 Tage seit dem letzten Tankvorgang."\n'
+            "03.01.2026;100;10;Tage seit dem letzten Tankvorgang: 1.25\n"
+            "04.01.2026;100;10;12:00 Uhr nach 3 Tagen Urlaub\n"
+            "05.01.2026;100;10;0,5 Tage\n"
+            "06.01.2026;100;10;1 Tag seit dem letzten Tanken (1,0 Tage)\n"
+        )
+        first, second, third, fourth, fifth, sixth = parse_fuel_csv(content)
+        self.assertIsNone(first.days_since_last_refueling)
+        self.assertEqual(second.days_since_last_refueling, 2.5)
+        self.assertEqual(third.days_since_last_refueling, 1.25)
+        self.assertTrue(fourth.days_automatic)
+        self.assertEqual(fourth.days_since_last_refueling, 1)
+        self.assertEqual(fifth.days_since_last_refueling, 0.5)
+        self.assertEqual(sixth.days_since_last_refueling, 1)
+        self.assertEqual(sixth.average_days_since_last_refueling, 1.25)
+
+    def test_invalid_day_intervals_in_remark(self) -> None:
+        """Report the line of a negative or ambiguous interval instead of guessing."""
+        for remark in ("-1,5 Tage seit dem letzten Tankvorgang", "2 Tage, 3 Tage"):
+            with self.subTest(remark=remark), self.assertRaises(CsvTransferError) as error:
+                parse_fuel_csv(
+                    "Datum;Teil-Km;Spritmenge;Bemerkung\n"
+                    "01.01.2026;100;10;12:00 Uhr\n"
+                    f"02.01.2026;100;10;{remark}\n"
+                )
+            self.assertEqual(error.exception.code, "fuel_csv_invalid_days")
+            self.assertEqual(str(error.exception), "3")
+
     def test_remarks_and_missing_times(self) -> None:
         """Keep ordinary remarks and date-only rows compatible with explicit local times."""
         content = (
@@ -254,6 +348,7 @@ class FuelCsvTests(unittest.TestCase):
             [row.timestamp for row in restored], [_START, _START + timedelta(seconds=1)]
         )
         self.assertEqual([row.consumption for row in restored], [30, 30])
+        self.assertEqual(restored[1].days_since_last_refueling, 1 / 86400)
 
     def test_invalid_export(self) -> None:
         """Reject an invalid file atomically, including a bad row after a valid one."""
@@ -292,6 +387,67 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.hass = HomeAssistant(self.enterContext(TemporaryDirectory()))
         self.entry = SimpleNamespace(data=_DATA)
         self.meter = FuelMeter(self.hass, self.entry, "Car")
+
+    async def test_backfill_finalized_refuelings_once(self) -> None:
+        """Persist missing days once, excluding the initial odometer and keeping overrides."""
+        meter = self.meter
+        self.entry.data = {**_DATA, "finalized": True}
+        await meter._store.async_save(
+            {
+                "readings": [
+                    {"timestamp": _START.isoformat(), "value": 1000, "initial": True},
+                    {"timestamp": (_START + _HOUR).isoformat(), "value": 1100, "liters": 10},
+                    {"timestamp": (_START + 37 * _HOUR).isoformat(), "value": 1300, "liters": 20},
+                    {
+                        "timestamp": (_START + 40 * _HOUR).isoformat(),
+                        "value": 1400,
+                        "liters": 10,
+                        "days_since_last_refueling": 2.25,
+                    },
+                ]
+            }
+        )
+        with patch.object(meter._store, "async_save", wraps=meter._store.async_save) as save:
+            await meter.async_load()
+            await meter.async_load()
+            save.assert_awaited_once()
+        stored = (await meter._store.async_load())["readings"]
+        self.assertNotIn("days_since_last_refueling", stored[0])
+        self.assertEqual(
+            [row["days_since_last_refueling"] for row in stored[1:]], [None, 1.5, 2.25]
+        )
+        self.assertEqual(
+            [row.average_days_since_last_refueling for row in meter.readings],
+            [None, None, 1.5, 1.875],
+        )
+        self.assertTrue(meter.finalized)
+
+    async def test_refueling_days_follow_edits(self) -> None:
+        """Recalculate automatic intervals after timeline changes and preserve manual zero."""
+        meter = self.meter
+        fields = {"liters": 10, "trip_distance": 100}
+        await meter.async_add_reading(None, _START, fields=fields)
+        end = _START + 48 * _HOUR
+        await meter.async_add_reading(None, end, fields={**fields, "full_tank": False})
+        await meter.async_add_reading(
+            None, end + _HOUR, fields={**fields, "days_since_last_refueling": 0}
+        )
+        await meter.async_add_reading(None, _START + 12 * _HOUR, fields=fields)
+        self.assertEqual(
+            [r.days_since_last_refueling for r in meter.readings], [None, 0.5, 1.5, 0]
+        )
+        self.assertEqual(meter.readings[2].average_days_since_last_refueling, 1)
+        self.assertAlmostEqual(meter.latest_reading.average_days_since_last_refueling, 2 / 3)
+        restored = FuelMeter(self.hass, self.entry, "Car")
+        await restored.async_load()
+        await restored.async_delete_reading(_START + 12 * _HOUR)
+        self.assertEqual(restored.readings[1].days_since_last_refueling, 2)
+        self.assertEqual(restored.latest_reading.days_since_last_refueling, 0)
+        await restored.async_update_reading(
+            end + _HOUR, None, end + 6 * _HOUR, fields={**fields, "days_since_last_refueling": ""}
+        )
+        self.assertEqual(restored.latest_reading.days_since_last_refueling, 0.25)
+        self.assertEqual(restored.latest_reading.average_days_since_last_refueling, 1.125)
 
     async def test_receipt_edits_and_reload(self) -> None:
         """Restore a legacy first purchase and recalculate later automatic distances."""
@@ -503,10 +659,12 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
                 "timestamp": (_START + _HOUR).isoformat(),
                 "trip_distance": 200,
                 "liters": 10,
+                "days_since_last_refueling": 1.25,
             },
             blocking=True,
         )
         self.assertEqual(self.meter.latest_reading.consumption, 5)
+        self.assertEqual(self.meter.latest_reading.days_since_last_refueling, 1.25)
         self.assertTrue(self.meter.latest_reading.full_tank)
         self.assertIsNone(self.meter.latest_reading.value)
         self.assertIsNone(self.meter.latest_reading.amount)
@@ -596,6 +754,10 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             {"amount": 19.999},
             {"amount": -1},
             {"trip_distance": -1},
+            {"days_since_last_refueling": -1},
+            {"days_since_last_refueling": float("nan")},
+            {"days_since_last_refueling": float("inf")},
+            {"days_since_last_refueling": True},
             {"fuel_type": " "},
             {"full_tank": "false"},
             {},
@@ -777,6 +939,40 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         await meter.async_import_readings(items)
         self.assertEqual([r.consumption for r in meter.readings], [5, 10])
 
+    async def test_reimport_adds_explicit_day_intervals_once(self) -> None:
+        """Fill an automatic value, protect a manual one and derive gaps from stored times."""
+        meter = self.meter
+        fields = {"liters": 10, "trip_distance": 100}
+        await meter.async_add_reading(1000, _START, fields=fields)
+        await meter.async_add_reading(1100, _START + 36 * _HOUR, fields=fields)
+        await meter.async_add_reading(
+            1200, _START + 48 * _HOUR, fields={**fields, "days_since_last_refueling": 4}
+        )
+        content = (
+            "Datum;Km-Stand;Teil-Km;Spritmenge;Bemerkung\n"
+            "02.01.2026;1100;100;10;2,50 Tage seit dem letzten Tankvorgang\n"
+            "03.01.2026;1200;100;10;3 Tage seit dem letzten Tankvorgang\n"
+            "04.01.2026;1300;100;10;12:00 Uhr\n"
+        )
+        with patch("homeassistant.util.dt.DEFAULT_TIME_ZONE", new=UTC):
+            rows = parse_fuel_csv(content, existing=True)
+            items = [row.as_dict(derived=False) for row in rows]
+            self.assertEqual(
+                await meter.async_import_readings(items),
+                {"added": 1, "updated": 1, "unchanged": 1},
+            )
+            self.assertEqual(
+                await meter.async_import_readings(items),
+                {"added": 0, "updated": 0, "unchanged": 3},
+            )
+        self.assertEqual(
+            [row.days_since_last_refueling for row in meter.readings], [None, 2.5, 4, 1.5]
+        )
+        self.assertAlmostEqual(meter.latest_reading.average_days_since_last_refueling, 8 / 3)
+        restored = FuelMeter(self.hass, self.entry, "Car")
+        await restored.async_load()
+        self.assertEqual(restored.readings, meter.readings)
+
     async def test_reimport_completes_receipts(self) -> None:
         """Match local dates across different times and persist only missing fields."""
         meter = self.meter
@@ -884,6 +1080,9 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first.timestamp, first.value), (afternoon, 1000))
         self.assertGreater(second.timestamp, afternoon)
         self.assertEqual(second.distance, 200)
+        self.assertEqual(
+            second.days_since_last_refueling, (second.timestamp - afternoon) / timedelta(days=1)
+        )
 
     async def test_history_limit_applies_to_combined_timeline(self) -> None:
         """Reject an oversized merge and manual edits before writing or notifying sensors."""
@@ -976,15 +1175,17 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(_hourly_value(meter.series("value"), end))
 
     async def test_vehicle_comparison_history(self) -> None:
-        """Compare all 14 sensors, excluding unavailable values and disabled entities."""
+        """Compare all 16 sensors and open the available averages in a single graph."""
         without_price_or_type = {
             "value",
             "distance",
+            "days_since_last_refueling",
             "liters",
             "consumption",
             "total_liters",
             "total_distance",
             "average_consumption",
+            "average_days_since_last_refueling",
         }
         fields = without_price_or_type | {
             "amount",
@@ -1016,7 +1217,9 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             )
             readings = [{"timestamp": start, "value": 1000, "initial": True}]
             if receipt is not None:
-                readings.append({"timestamp": end, "value": 1500, **receipt})
+                readings.append(
+                    {"timestamp": end, "value": 1500, "days_since_last_refueling": 1.5, **receipt}
+                )
             await meter.async_import_readings(readings)
             entries.append(entry)
         entries.append(SimpleNamespace(disabled_by=None, runtime_data=object()))
@@ -1030,8 +1233,23 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             registry.return_value.async_get.return_value = None
             websocket_list_readings(self.hass, connection, message)
             payload = connection.send_result.call_args.args[1]
-            self.assertEqual(payload["comparison_history_urls"].keys(), fields)
-            for field, url in payload["comparison_history_urls"].items():
+            links = payload["comparison_history_urls"]
+            self.assertEqual(links.keys(), fields | {"all_averages"})
+            averages = parse_qs(urlsplit(links["all_averages"]).query)
+            self.assertEqual(averages["start_date"], [_START.isoformat()])
+            self.assertEqual(averages["end_date"], [(end + _HOUR).isoformat()])
+            self.assertCountEqual(
+                averages["entity_id"][0].split(","),
+                [
+                    f"sensor.{name}_{field}"
+                    for field in fields
+                    if field.startswith("average_")
+                    for name in ("car", "van", "bike")
+                    if name != "bike" or field in without_price_or_type
+                ],
+            )
+            for field in fields:
+                url = links[field]
                 query = parse_qs(urlsplit(url).query)
                 expected = [f"sensor.car_{field}", f"sensor.van_{field}"]
                 if field in without_price_or_type:
@@ -1049,10 +1267,31 @@ class FuelMeterTests(unittest.IsolatedAsyncioTestCase):
             registry.return_value.async_get.side_effect = {
                 "sensor.van_cost_per_100km": SimpleNamespace(disabled=True),
                 "sensor.van_fuel_type": SimpleNamespace(disabled=True),
+                "sensor.van_average_days_since_last_refueling": SimpleNamespace(disabled=True),
             }.get
             websocket_list_readings(self.hass, connection, message)
             links = connection.send_result.call_args.args[1]["comparison_history_urls"]
-            self.assertEqual(links.keys(), fields - {"cost_per_100km", "fuel_type"})
+            self.assertEqual(links.keys(), fields - {"cost_per_100km", "fuel_type"} | {"all_averages"})
+            self.assertNotIn("sensor.van_average_days_since_last_refueling", links["all_averages"])
+
+    def test_fleet_days_use_each_vehicles_previous_purchase(self) -> None:
+        """Count each interval once, including simultaneous and partial refuelings."""
+        fields = {"liters": 10, "trip_distance": 100}
+        car = FuelMeter.parse_readings([
+            {"timestamp": _START, **fields},
+            {"timestamp": _START + 12 * _HOUR, **fields, "full_tank": False},
+            {"timestamp": _START + 48 * _HOUR, **fields},
+        ])
+        van = FuelMeter.parse_readings([
+            {"timestamp": _START + 6 * _HOUR, **fields},
+            {"timestamp": _START + 48 * _HOUR, **fields, "days_since_last_refueling": 4},
+        ])
+        bike = FuelMeter.parse_readings([{"timestamp": _START + 48 * _HOUR, **fields}])
+        fleet = _combined_history([car, van, bike])
+        self.assertEqual([r.days_since_last_refueling for r in fleet], [None, None, 0.5, 4])
+        self.assertEqual(
+            [r.average_days_since_last_refueling for r in fleet], [None, None, 0.5, 2]
+        )
 
     async def test_combined_history_closes_only_the_same_vehicle(self) -> None:
         """Interleaved purchases share totals but only their own full tank closes a group."""
@@ -1226,7 +1465,7 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         return entries
 
     async def test_fleet_sensors_follow_vehicle_changes(self) -> None:
-        """Verify six independent entities, their history and vehicle membership changes."""
+        """Verify eight shared entities, their history and vehicle membership changes."""
         hass, recorder = self.hass, self.recorder
         entries = await self._setup_fleet("car", "van")
         car, van = (entry.runtime_data for entry in entries)
@@ -1257,6 +1496,8 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         fleet = hass.data[DOMAIN][DATA_FLEET]
         ids = fleet.entity_ids.copy()
         expected = {
+            "days_since_last_refueling": (2 / 24, "d"),
+            "average_days_since_last_refueling": (2 / 24, "d"),
             "total_liters": (50, "L"),
             "total_amount": (85, "€"),
             "total_distance": (700, "km"),
@@ -1298,6 +1539,8 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats.keys(), set(ids.values()))
         volume = ids["total_liters"]
         self.assertEqual([row["state"] for row in stats[volume]], [40, 50])
+        for field in ("days_since_last_refueling", "average_days_since_last_refueling"):
+            self.assertEqual(stats[ids[field]][0]["mean"], 2 / 24)
 
         tracked = [volume, car.entity_ids["total_liters"]]
 
@@ -1514,7 +1757,7 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         meter = entry.runtime_data
         ids = meter.entity_ids
         self.assertEqual({key: ids[key] for key in original_fields}, original_ids)
-        self.assertEqual(len(ids), 14)
+        self.assertEqual(len(ids), 16)
         registry = entity_registry.async_get(hass)
         self.assertEqual(
             len({registry.async_get(eid).device_id for eid in ids.values()}), 1
@@ -1522,12 +1765,14 @@ class FuelRecorderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hass.states.get(ids["fuel_type"]).state, "Super E10")
         self.assertEqual(float(hass.states.get(ids["consumption"]).state), 6)
         links = _meter_payload(meter)["history_urls"]
-        self.assertEqual(len(links), 14)
+        self.assertEqual(len(links), 16)
         fuel_end = parse_qs(urlsplit(links["fuel_type"]).query)["end_date"][0]
         numeric_end = parse_qs(urlsplit(links["value"]).query)["end_date"][0]
         self.assertEqual(datetime.fromisoformat(fuel_end), end + _HOUR)
         self.assertEqual(datetime.fromisoformat(numeric_end), end)
         for field, value in {
+            "days_since_last_refueling": 2 / 24,
+            "average_days_since_last_refueling": 2 / 24,
             "cost_per_100km": 9,
             "total_liters": 70,
             "total_amount": 113.40,

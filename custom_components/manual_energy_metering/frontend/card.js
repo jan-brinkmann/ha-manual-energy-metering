@@ -541,7 +541,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
       return 3;
     }
     if (this._isFuel) {
-      return 10;
+      return 11;
     }
     if (!this._config?.show_photo_buttons) {
       return 7;
@@ -2883,7 +2883,7 @@ class ManualEnergyMeteringCard extends HTMLElement {
         accent-color: var(--primary-color);
         cursor: pointer;
       }
-      #trip_distance::placeholder { font-size: 0.75rem; }
+      .fuel-detail input::placeholder { font-size: 0.75rem; }
       label span {
         color: var(--secondary-text-color);
         font-size: 0.82rem;

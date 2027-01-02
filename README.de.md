@@ -53,7 +53,7 @@ In einer englischsprachigen Home-Assistant-Oberfläche wird die Integration als
 | Strom | `cal`, `Gcal`, `GJ`, `GWh`, `J`, `kcal`, `kJ`, `kWh`, `Mcal`, `MJ`, `mWh`, `MWh`, `thm`, `TWh`, `Wh` | Hauptstromzähler für Bezug und/oder Einspeisung, PV-Erzeugung |
 | Gas | `CCF`, `ft³`, `L`, `MCF`, `m³` sowie alle Stromeinheiten aus der Tabelle | Gasheizung, Fernwärmestation |
 | Wasser | `CCF`, `ft³`, `gal`, `L`, `MCF`, `m³` | Hauptwasserzähler, Gartenwasserzähler |
-| Fahrzeug | `km`, `L`, `€`, `L/100 km`, `€/L` | Tankvorgänge eines Autos mit Verbrennungsmotor |
+| Fahrzeug | `km`, `d`, `L`, `€`, `L/100 km`, `€/L` | Tankvorgänge eines Autos mit Verbrennungsmotor |
 
 `gal` bezeichnet US-Gallonen und `thm` US-Therms.
 
@@ -220,6 +220,17 @@ haben Vorrang. Bei Änderungen berechnet die Integration die automatischen
 Strecken neu. Für Verbrauch und Kosten pro 100 km muss die Gesamtstrecke
 des Tankintervalls positiv sein.
 
+Im Feld **Tage seit dem letzten Tankvorgang** kannst du eine Dezimalzahl
+wie **1,5** eingeben. Lässt du das Feld leer, berechnet die Integration den
+Abstand aus Datum und Uhrzeit der beiden Tankvorgänge. 36 Stunden entsprechen
+1,5 Tagen. Beim ersten Tankvorgang bleibt der Wert ohne manuelle Angabe leer.
+Ein Anfangskilometerstand zählt dabei nur für die Strecke.
+
+Beim Bearbeiten erkennst du automatisch berechnete Abstände am leeren Feld.
+Wenn du einen Tankvorgang einfügst, verschiebst oder löschst, berechnet die
+Integration die betroffenen Abstände neu. Manuelle Angaben bleiben erhalten.
+Zum Wechsel auf die automatische Berechnung leerst du das Feld und speicherst.
+
 Das Häkchen **Vollgetankt** ist bei neuen Tankvorgängen gesetzt. Entferne es
 bei einer Teilbetankung. Verbrauch und Kosten pro 100 km bleiben offen,
 bis du wieder volltankst. Dann addiert die Integration die Liter, Beträge
@@ -239,17 +250,23 @@ Bei 500 km Strecke, 40 L und 68,40 € ergeben sich **8 L/100 km**
 (`40 ÷ 500 × 100`), **1,71 €/L** (`68,40 ÷ 40`) und **13,68 €/100 km**
 (`68,40 ÷ 500 × 100`). Die Tabelle zeigt diese Werte für jeden Tankvorgang.
 
-Jedes Fahrzeug erhält 14 Sensoren. Sie zeigen Kilometerstand, Strecke,
-getankte Menge, Rechnungsbetrag, Kraftstoffart, Verbrauch, Literpreis und
-Kosten pro 100 km für jeden Tankvorgang
+Jedes Fahrzeug erhält 16 Sensoren. Sie zeigen Kilometerstand, Strecke,
+Tage seit dem letzten Tankvorgang, getankte Menge, Rechnungsbetrag,
+Kraftstoffart, Verbrauch, Literpreis und Kosten pro 100 km für jeden Tankvorgang
 sowie die **getankte Gesamtmenge**, die **Kraftstoffkosten gesamt**, die
 **gefahrenen Kilometer gesamt**, den **Durchschnittsverbrauch**, den
-**durchschnittlichen Preis pro Liter** und die **durchschnittlichen Kosten
-pro 100 km**.
+**durchschnittlichen Preis pro Liter**, die **durchschnittlichen Kosten
+pro 100 km** und die **durchschnittlichen Tage zwischen Tankvorgängen**.
 
 Nach dem Update und dem Neustart von Home Assistant legt die Integration
 die zusätzlichen Sensoren auch für bereits eingerichtete Fahrzeuge automatisch
-an. Sie berechnet deren gesamten Verlauf aus den gespeicherten Tankvorgängen.
+an. Sie trägt fehlende Tagesabstände einmalig nach, auch bei finalisierten
+Fahrzeugen, und berechnet den gesamten Verlauf.
+
+Für den Tagesdurchschnitt addiert die Integration bei jedem Tankvorgang
+alle bisher bekannten Abstände und teilt die Summe durch deren Anzahl.
+Teilbetankungen zählen mit. Bei 1,5 und 3 Tagen beträgt der Durchschnitt
+2,25 Tage.
 
 Die Gesamtstrecke summiert die eingegebenen und berechneten Tageskilometer
 seit dem ersten Tankvorgang. Alle Tankvorgänge zählen zur Gesamtmenge.
@@ -275,19 +292,25 @@ mit ihren genauen Zeitpunkten und den berechneten Werten.
 
 Ab zwei aktiven Fahrzeugen zeigt die Fahrzeugübersicht die verfügbaren
 Verlaufslinks unter **Fahrzeuge vergleichen** und **Alle Fahrzeuge zusammen**.
-Unter **Fahrzeuge vergleichen** kannst du alle 14 Sensoren vergleichen.
-Dazu gehören Kilometerstand, Strecke, getankte Menge, Rechnungsbetrag,
-Kraftstoffart, Verbrauch, Literpreis, Kosten pro 100 km sowie die Summen
-und Durchschnittswerte. Ein Link erscheint, sobald mindestens zwei aktive
+Unter **Fahrzeuge vergleichen** kannst du alle 16 Sensoren vergleichen.
+Ein einzelner Messwert erscheint als Link, sobald mindestens zwei aktive
 Fahrzeuge dafür Messwerte und jeweils einen aktivierten Sensor haben.
-Der Home-Assistant-Verlauf zeigt die Werte dieser Fahrzeuge gemeinsam an.
+Mit **Alle Durchschnittswerte** öffnest du die verfügbaren Durchschnitte
+für Verbrauch, Literpreis, Kosten pro 100 km und Tage zwischen Tankvorgängen
+gemeinsam im Home-Assistant-Verlauf.
 
-Beim ersten aktiven Fahrzeug legt die Integration einmalig sechs gemeinsame
+Beim ersten aktiven Fahrzeug legt die Integration einmalig acht gemeinsame
 Sensoren an. Suche unter **Einstellungen → Geräte & Dienste → Entitäten** nach
 **Alle Fahrzeuge**. Die Sensoren liefern Gesamtmenge (L), Gesamtkosten (€),
 Gesamtstrecke (km), Durchschnittsverbrauch (L/100 km), Durchschnittspreis
-(€/L) und Durchschnittskosten (€/100 km). In der Fahrzeugübersicht öffnet
+(€/L), Durchschnittskosten (€/100 km), Tage seit dem letzten Tankvorgang
+und durchschnittliche Tage zwischen Tankvorgängen. In der Fahrzeugübersicht öffnet
 **Alle Fahrzeuge zusammen** die Verlaufslinks zu diesen Sensoren.
+
+Bei jedem Tankvorgang zeigt die Flotte den Abstand zum vorherigen Tanken
+desselben Fahrzeugs. Für den gemeinsamen Tagesdurchschnitt zählt jeder
+bekannte Abstand aller aktiven Fahrzeuge einmal, auch bei zeitgleichen
+Tankvorgängen.
 
 Die Sensoren aktualisieren sich automatisch, sobald du Tankvorgänge änderst
 oder Fahrzeuge aktivierst oder deaktivierst. Für die Durchschnittswerte
@@ -301,7 +324,8 @@ mit bekanntem Betrag.
 Für Automatisierungen nutze `manual_energy_metering.add_refueling` mit
 `config_entry_id`, `timestamp`, `liters` und `trip_distance`. Mit einem vorherigen
 Kilometerstand kannst du `odometer` anstelle von `trip_distance` angeben.
-`amount` und `fuel_type` sind optional. Setze `full_tank` bei einer Teilbetankung
+`days_since_last_refueling`, `amount` und `fuel_type` sind optional.
+Setze `full_tank` bei einer Teilbetankung
 auf `false`. Der Standardwert ist `true`. Ein erneuter Eintrag zum gleichen Zeitpunkt
 ersetzt den bisherigen Tankvorgang. Mit `manual_energy_metering.delete_reading`
 kannst du ihn anhand des gespeicherten Zeitpunkts löschen.
@@ -320,6 +344,19 @@ Bei mehreren unterschiedlichen Uhrzeiten in einer Bemerkung meldet der Import
 die betroffene Zeile. Bei einem neuen Eintrag setzt die Integration
 die Sekunden auf null. Bei mehreren Einträgen in derselben Minute vergibt
 sie unterschiedliche Sekunden. Bereits gespeicherte Uhrzeiten bleiben erhalten.
+
+Stimmt der Tagesabstand mit der Zeit zwischen zwei aufeinanderfolgenden
+Tankvorgängen überein, steht in `Bemerkung` nur die Uhrzeit. Bei einer
+Abweichung schreibt der Export zum Beispiel
+`18:47 Uhr; 2,50 Tage seit dem letzten Tankvorgang`. Eine manuelle Angabe
+beim ersten Tankvorgang wird ebenfalls exportiert.
+
+Der Import übernimmt die Tagesangabe auch aus Freitext, zum Beispiel
+`Tage seit dem letzten Tankvorgang: 2.5`. Fehlt sie, berechnet die Integration
+den Abstand aus den Zeitstempeln. Bei einer erneuten Einfuhr kann die Angabe
+einen automatisch berechneten Abstand ersetzen. Manuell gespeicherte Werte
+bleiben erhalten. Bei widersprüchlichen Tagesangaben meldet der Import die
+betroffene Zeile.
 
 Wähle beim Anlegen des Fahrzeugs **Tankvorgänge importieren**. Für ein bestehendes
 Fahrzeug öffne unter **Einstellungen → Geräte & Dienste** die Integration und

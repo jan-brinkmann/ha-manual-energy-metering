@@ -70,6 +70,7 @@ ADD_REFUELING_SCHEMA = vol.Schema(
         vol.Required(ATTR_TIMESTAMP): cv.datetime,
         vol.Optional("odometer"): vol.Coerce(float),
         vol.Optional("trip_distance"): vol.Coerce(float),
+        vol.Optional("days_since_last_refueling"): vol.Any(None, int, float, str),
         vol.Required("liters"): vol.Coerce(float),
         vol.Optional("amount"): vol.Coerce(float),
         vol.Optional("fuel_type"): cv.string,

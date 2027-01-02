@@ -63,7 +63,7 @@ async def async_setup_platform(
     async_add_entities: AddEntitiesCallback,
     discovery_info: DiscoveryInfoType | None = None,
 ) -> None:
-    """Register the six shared sensors outside individual vehicle config entries."""
+    """Register shared fleet sensors outside individual vehicle config entries."""
     if discovery_info and discovery_info.get(DATA_FLEET):
         fleet = hass.data[DOMAIN][DATA_FLEET]
         await async_get_current_platform().async_add_entities(

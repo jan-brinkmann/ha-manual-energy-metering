@@ -25,14 +25,23 @@ from .interpolation import (
 from .meter import BaseMeter, ReadingError, ReadingHistory
 
 _LOGGER = logging.getLogger(__name__)
-FUEL_FIELDS = ("trip_distance", "liters", "amount", "fuel_type", "full_tank")
+FUEL_FIELDS = (
+    "trip_distance",
+    "days_since_last_refueling",
+    "liters",
+    "amount",
+    "fuel_type",
+    "full_tank",
+)
 FLEET_FIELDS = (
+    "days_since_last_refueling",
     "total_liters",
     "total_amount",
     "total_distance",
     "average_consumption",
     "average_price_per_liter",
     "average_cost_per_100km",
+    "average_days_since_last_refueling",
 )
 MAX_FUEL_HISTORY_YEARS = 100
 
@@ -54,6 +63,8 @@ class FuelReading(Reading[float | None]):
     amount: float | None
     fuel_type: str | None
     trip_distance: float | None = None
+    days_since_last_refueling: float | None = None
+    days_automatic: bool = True
     recorded_full_tank: bool | None = None
     time_from_csv: bool = field(default=False, compare=False, repr=False)
     distance: float | None = None
@@ -65,6 +76,7 @@ class FuelReading(Reading[float | None]):
     average_consumption: float | None = None
     average_price_per_liter: float | None = None
     average_cost_per_100km: float | None = None
+    average_days_since_last_refueling: float | None = None
 
     @property
     def full_tank(self) -> bool:
@@ -78,8 +90,12 @@ class FuelReading(Reading[float | None]):
             return None
         return self.amount / self.liters
 
+    def elapsed_days(self, previous: datetime | None) -> float | None:
+        """Measure the elapsed time since the preceding purchase in 24-hour days."""
+        return (self.timestamp - previous) / timedelta(days=1) if previous else None
+
     def as_dict(self, *, derived: bool = True) -> dict[str, Any]:
-        """Serialize the original inputs and optionally the calculated measurements."""
+        """Persist the interval and its origin, optionally including other measurements."""
         data = {
             "timestamp": self.timestamp.isoformat(),
             "value": self.value,
@@ -90,8 +106,11 @@ class FuelReading(Reading[float | None]):
         }
         if self.liters is None:
             data["initial"] = True
-        elif derived or self.recorded_full_tank is not None:
-            data["full_tank"] = self.full_tank
+        else:
+            data["days_since_last_refueling"] = self.days_since_last_refueling
+            data["days_automatic"] = self.days_automatic
+            if derived or self.recorded_full_tank is not None:
+                data["full_tank"] = self.full_tank
         if self.time_from_csv and not derived:
             data["time_from_csv"] = True
         if derived:
@@ -106,6 +125,7 @@ class FuelReading(Reading[float | None]):
                 average_consumption=self.average_consumption,
                 average_price_per_liter=self.average_price_per_liter,
                 average_cost_per_100km=self.average_cost_per_100km,
+                average_days_since_last_refueling=self.average_days_since_last_refueling,
             )
         return data
 
@@ -319,6 +339,11 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
         fields = fields or {}
         fuel_type = fields.get("fuel_type")
         trip = fields.get("trip_distance")
+        days = fields.get("days_since_last_refueling")
+        if isinstance(days, bool):
+            raise ReadingError("invalid_refueling", "Expected a number of days")
+        if days == "":
+            days = None
         full_tank = fields.get("full_tank")
         time_from_csv = fields.get("time_from_csv") is True
         if (
@@ -328,6 +353,7 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
             and fields.get("amount") is None
             and full_tank is None
             and trip is None
+            and days is None
             and (fuel_type is None or isinstance(fuel_type, str))
         ):
             return FuelReading(
@@ -341,6 +367,8 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
                 else None
             )
             distance = cls._normalize_value(trip) if trip is not None else None
+            if days is not None:
+                days = cls._normalize_value(days)
         except ReadingError as err:
             raise ReadingError("invalid_refueling", "Invalid receipt values") from err
         if (
@@ -370,6 +398,8 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
             amount,
             fuel_type.strip() if fuel_type else None,
             trip_distance=distance,
+            days_since_last_refueling=days,
+            days_automatic=days is None or fields.get("days_automatic") is True,
             recorded_full_tank=full_tank,
             time_from_csv=time_from_csv,
         )
@@ -429,9 +459,12 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
         require_distance: set[datetime] | None = None,
         combined: bool = False,
     ) -> list[FuelReading]:
-        """Accumulate shared totals and backfill rates only within the closing vehicle."""
+        """Accumulate totals and averages, tracking each vehicle's purchases separately."""
         resolved = []
         odometers: dict[int, float | None] = {}
+        last_refueling: dict[int, datetime] = {}
+        total_days = Decimal(0)
+        day_count = 0
         intervals: dict[int, _TankInterval] = defaultdict(_TankInterval)
         total_liters = Decimal(0)
         total_amount = Decimal(0)
@@ -457,9 +490,16 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
                 and previous is not None
             ):
                 distance = float(Decimal(str(reading.value)) - Decimal(str(previous)))
+            days = reading.days_since_last_refueling
             consumption = None
             cost_per_100km = None
             if reading.liters is not None:
+                if reading.days_automatic:
+                    days = reading.elapsed_days(last_refueling.get(vehicle))
+                last_refueling[vehicle] = reading.timestamp
+                if days is not None:
+                    total_days += Decimal(str(days))
+                    day_count += 1
                 if (
                     distance is None
                     and require_distance
@@ -517,6 +557,10 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
                 reading,
                 value=None if combined else reading.value,
                 distance=distance,
+                days_since_last_refueling=days,
+                average_days_since_last_refueling=(
+                    float(total_days / day_count) if day_count else None
+                ),
                 consumption=consumption,
                 cost_per_100km=cost_per_100km,
                 total_liters=float(total_liters),
@@ -580,19 +624,28 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
         )
 
     async def async_load(self) -> None:
-        """Restore original receipts and derive their chronological measurements."""
+        """Backfill missing intervals once on load, including for finalized vehicles."""
         stored = await self._store.async_load()
         if not stored:
             return
         try:
-            self._readings = self.parse_readings(stored["readings"])
+            items = stored["readings"]
+            readings = self.parse_readings(items)
         except (KeyError, TypeError, ValueError):
             _LOGGER.exception("Invalid refuelings for %s", self.name)
+            return
+        if any(
+            item.get("liters") is not None and "days_since_last_refueling" not in item
+            for item in items
+        ):
+            stored["readings"] = [row.as_dict(derived=False) for row in readings]
+            await self._store.async_save(stored)
+        self._readings = readings
 
     def _merge_readings(
         self, items: list[dict[str, Any]]
     ) -> tuple[list[FuelReading], dict[str, int]]:
-        """Fill absent inputs once per receipt and validate the combined history."""
+        """Fill absent inputs and apply explicit CSV intervals over automatic values."""
         incoming = self.parse_readings(items)
         by_day: dict[date, list[FuelReading]] = defaultdict(list)
         for item in self._readings:
@@ -622,6 +675,9 @@ class FuelMeter(BaseMeter[FuelReading], FuelHistory):
                     )
                     if getattr(stored, key) is None and getattr(item, key) is not None
                 }
+                if stored.days_automatic and not item.days_automatic:
+                    missing["days_since_last_refueling"] = item.days_since_last_refueling
+                    missing["days_automatic"] = False
                 if missing:
                     merged[stored.timestamp] = replace(stored, **missing)
                     day_readings[day_readings.index(stored)] = merged[stored.timestamp]

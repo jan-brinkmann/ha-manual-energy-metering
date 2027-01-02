@@ -11,6 +11,9 @@
       "distance": {
         "name": "Strecke seit dem letzten Tankvorgang"
       },
+      "days_since_last_refueling": {
+        "name": "Tage seit dem letzten Tankvorgang"
+      },
       "liters": {
         "name": "Getankte Menge"
       },
@@ -38,6 +41,9 @@
       "total_distance": {
         "name": "Gefahrene Kilometer gesamt"
       },
+      "average_days_since_last_refueling": {
+        "name": "Durchschnittliche Tage zwischen Tankvorgängen"
+      },
       "average_consumption": {
         "name": "Durchschnittsverbrauch"
       },
@@ -47,6 +53,9 @@
       "average_cost_per_100km": {
         "name": "Durchschnittliche Kosten pro 100 km"
       },
+      "fleet_days_since_last_refueling": {
+        "name": "Alle Fahrzeuge Tage seit dem letzten Tankvorgang"
+      },
       "fleet_total_liters": {
         "name": "Alle Fahrzeuge Gesamtmenge"
       },
@@ -55,6 +64,9 @@
       },
       "fleet_total_distance": {
         "name": "Alle Fahrzeuge Gesamtstrecke"
+      },
+      "fleet_average_days_since_last_refueling": {
+        "name": "Alle Fahrzeuge Durchschnittliche Tage zwischen Tankvorgängen"
       },
       "fleet_average_consumption": {
         "name": "Alle Fahrzeuge Durchschnittsverbrauch"
@@ -175,6 +187,7 @@
       "fuel_history_too_long": "Zwischen dem ersten und dem letzten Eintrag dürfen höchstens 100 Jahre liegen. Prüfe beide Datumsangaben.",
       "fuel_csv_invalid": "Prüfe Datum, Uhrzeit, Werte und Spaltenzahl in Zeile {line}.",
       "fuel_csv_multiple_times": "Die Bemerkung in Zeile {line} enthält mehrere unterschiedliche Uhrzeiten. Lass nur die Uhrzeit des Tankvorgangs stehen.",
+      "fuel_csv_invalid_days": "Prüfe die Tagesangabe in der Bemerkung in Zeile {line}. Gib einen einzelnen Wert ab null ein, zum Beispiel 2,5 Tage seit dem letzten Tankvorgang.",
       "fuel_csv_currency": "Gib die Kosten in Zeile {line} in EUR an.",
       "fuel_csv_fuel_type": "Prüfe die Kraftstoffnummer in Zeile {line}.",
       "fuel_csv_size": "Wähle eine CSV-Datei mit bis zu 20 MiB und 1 bis 100.000 Einträgen.",
@@ -254,6 +267,10 @@
         "trip_distance": {
           "name": "Strecke seit dem letzten Tankvorgang",
           "description": "Pflichtfeld, wenn sich die Strecke aus dem aktuellen und dem vorherigen Kilometerstand nicht berechnen lässt."
+        },
+        "days_since_last_refueling": {
+          "name": "Tage seit dem letzten Tankvorgang",
+          "description": "Lass das Feld leer, um die verstrichenen Tage seit dem letzten Tankvorgang automatisch zu berechnen."
         },
         "liters": {
           "name": "Getankte Menge"

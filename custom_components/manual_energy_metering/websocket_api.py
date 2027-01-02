@@ -157,18 +157,18 @@ def _export_statistics_history_url(item: dict[str, Any]) -> str | None:
 
 
 def _fuel_history_url(
-    field: str, sources: list[tuple[str, tuple[FuelReading, ...]]]
+    sources: list[tuple[str, str, tuple[FuelReading, ...]]],
 ) -> str | None:
     """Cover the full time range of the selected sensors, including isolated endpoints."""
     if not sources:
         return None
-    start = min(rows[0].timestamp for _, rows in sources)
+    start = min(rows[0].timestamp for _, _, rows in sources)
     last, include_last_hour = max(
         (rows[-1].timestamp, field == "fuel_type" or has_isolated_endpoint(rows, field))
-        for _, rows in sources
+        for field, _, rows in sources
     )
     return _statistics_history_url(
-        ",".join(entity_id for entity_id, _ in sources),
+        ",".join(entity_id for _, entity_id, _ in sources),
         start.replace(minute=0, second=0, microsecond=0),
         last,
         include_last_hour=include_last_hour,
@@ -178,14 +178,16 @@ def _fuel_history_url(
 def _fuel_comparison_urls(
     hass: HomeAssistant, vehicles: list[FuelMeter]
 ) -> dict[str, str | None]:
-    """Compare each measurement available on at least two enabled vehicles."""
+    """Link comparable measurements individually and all available averages together."""
     histories = [(meter.entity_ids, meter.readings) for meter in vehicles]
     registry = er.async_get(hass)
     urls = {}
+    averages = []
+    average_vehicles = set()
     for description in FUEL_SENSORS:
         field = description.key
         sources = []
-        for entity_ids, rows in histories:
+        for index, (entity_ids, rows) in enumerate(histories):
             if (entity_id := entity_ids.get(field)) is None:
                 continue
             if (entry := registry.async_get(entity_id)) is not None and entry.disabled:
@@ -196,9 +198,15 @@ def _fuel_comparison_urls(
                 and (field not in FLEET_FIELDS or row.liters is not None)
                 for row in reversed(rows)
             ):
-                sources.append((entity_id, rows))
+                sources.append((field, entity_id, rows))
+                if field.startswith("average_"):
+                    average_vehicles.add(index)
         if len(sources) >= 2:
-            urls[field] = _fuel_history_url(field, sources)
+            urls[field] = _fuel_history_url(sources)
+        if field.startswith("average_"):
+            averages.extend(sources)
+    if len(average_vehicles) >= 2:
+        urls["all_averages"] = _fuel_history_url(averages)
     return urls
 
 
@@ -209,7 +217,7 @@ def _fleet_history_urls(hass: HomeAssistant) -> dict[str, str | None]:
         return {}
     rows = fleet.readings
     return {
-        field: _fuel_history_url(field, [(entity_id, rows)])
+        field: _fuel_history_url([(field, entity_id, rows)])
         for field, entity_id in fleet.entity_ids.items()
         if any(getattr(row, field) is not None for row in reversed(rows))
     }
@@ -244,9 +252,14 @@ def _meter_payload(
             "readings": [item.as_dict() for item in readings],
             "history_urls": {
                 field: _fuel_history_url(
-                    field, [(entity_id, all_readings)] if all_readings else []
+                    [(field, entity_id, all_readings)] if all_readings else []
                 )
                 for field, entity_id in meter.entity_ids.items()
+                if field not in (
+                    "days_since_last_refueling",
+                    "average_days_since_last_refueling",
+                )
+                or any(getattr(row, field) is not None for row in all_readings)
             },
             "comparison_history_urls": (
                 _fuel_comparison_urls(hass, vehicles) if show_groups else {}

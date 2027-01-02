@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
+from datetime import datetime
 
 from homeassistant.components.recorder.util import get_instance
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -41,9 +43,17 @@ def active_vehicles(hass: HomeAssistant) -> list[FuelMeter]:
 
 
 def _combined_history(histories: list[tuple[FuelReading, ...]]) -> list[FuelReading]:
-    """Keep the final cumulative values at each timestamp after counting every purchase."""
+    """Keep the final totals and last known interval for simultaneous purchases."""
     rows = FuelMeter.combined_readings(histories)
-    return list({row.timestamp: row for row in rows}.values())
+    combined: dict[datetime, FuelReading] = {}
+    for row in rows:
+        if row.days_since_last_refueling is None and row.timestamp in combined:
+            row = replace(
+                row,
+                days_since_last_refueling=combined[row.timestamp].days_since_last_refueling,
+            )
+        combined[row.timestamp] = row
+    return list(combined.values())
 
 
 class FuelFleet(FuelHistory):

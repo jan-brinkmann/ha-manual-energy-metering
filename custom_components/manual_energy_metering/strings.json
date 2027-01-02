@@ -11,6 +11,9 @@
       "distance": {
         "name": "Trip distance"
       },
+      "days_since_last_refueling": {
+        "name": "Days since the last refueling"
+      },
       "liters": {
         "name": "Fuel volume"
       },
@@ -38,6 +41,9 @@
       "total_distance": {
         "name": "Total distance driven"
       },
+      "average_days_since_last_refueling": {
+        "name": "Average days between refuelings"
+      },
       "average_consumption": {
         "name": "Average fuel consumption"
       },
@@ -47,6 +53,9 @@
       "average_cost_per_100km": {
         "name": "Average cost per 100 km"
       },
+      "fleet_days_since_last_refueling": {
+        "name": "All vehicles Days since the last refueling"
+      },
       "fleet_total_liters": {
         "name": "All vehicles total fuel volume"
       },
@@ -55,6 +64,9 @@
       },
       "fleet_total_distance": {
         "name": "All vehicles total distance"
+      },
+      "fleet_average_days_since_last_refueling": {
+        "name": "All vehicles Average days between refuelings"
       },
       "fleet_average_consumption": {
         "name": "All vehicles average fuel consumption"
@@ -175,6 +187,7 @@
       "fuel_history_too_long": "The first and last entries must be no more than 100 years apart. Check both dates.",
       "fuel_csv_invalid": "Check the date, time, values and column count on line {line}.",
       "fuel_csv_multiple_times": "The remark on line {line} contains different times. Keep only the refueling time.",
+      "fuel_csv_invalid_days": "Check the days in the remark on line {line}. Enter one non-negative value, for example 2,5 Tage seit dem letzten Tankvorgang.",
       "fuel_csv_currency": "Line {line} uses a different currency. Enter the cost in EUR.",
       "fuel_csv_fuel_type": "Check the fuel code on line {line}.",
       "fuel_csv_size": "Choose a non-empty CSV file up to 20 MiB with at most 100,000 records.",
@@ -254,6 +267,10 @@
         "trip_distance": {
           "name": "Trip distance",
           "description": "Required unless the trip can be calculated from the current and previous odometer readings."
+        },
+        "days_since_last_refueling": {
+          "name": "Days since the last refueling",
+          "description": "Leave blank to calculate the elapsed days from the previous refueling."
         },
         "liters": {
           "name": "Fuel volume"

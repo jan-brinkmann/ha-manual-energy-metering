@@ -21,6 +21,9 @@ const fuelLabels = {
     meter_finalized: "This vehicle has been finalized.",
     trip: "Trip distance (km)",
     automatic: "Calculate from odometer readings",
+    days_since_last_refueling: "Days since last refueling",
+    automaticDays: "Calculate automatically",
+    days: "Days",
     value: "Odometer (km)",
     distance: "Distance (km)",
     liters: "Fuel volume (L)",
@@ -37,6 +40,8 @@ const fuelLabels = {
     average_consumption: "Average consumption (L/100 km)",
     average_price_per_liter: "Average price (€/L)",
     average_cost_per_100km: "Average cost (€/100 km)",
+    average_days_since_last_refueling: "Average days between refuelings",
+    all_averages: "All averages",
     invalid_refueling: "Enter a positive fuel volume and a trip distance. With a previous odometer reading, you can enter the current reading instead. Enter any cost in euros and cents.",
     non_monotonic: "The odometer must increase or stay the same between refuelings.",
     fuel_history_too_long: "The first and last entries must be no more than 100 years apart. Check both dates.",
@@ -62,6 +67,9 @@ const fuelLabels = {
     meter_finalized: "Dieses Fahrzeug ist finalisiert.",
     trip: "Tageskilometer (km)",
     automatic: "Automatisch aus Kilometerständen berechnen",
+    days_since_last_refueling: "Tage seit dem letzten Tankvorgang",
+    automaticDays: "Automatisch berechnen",
+    days: "Tage",
     value: "Kilometerstand (km)",
     distance: "Strecke (km)",
     liters: "Getankte Menge (L)",
@@ -78,6 +86,8 @@ const fuelLabels = {
     average_consumption: "Durchschnittsverbrauch (L/100 km)",
     average_price_per_liter: "Durchschnittspreis (€/L)",
     average_cost_per_100km: "Durchschnittskosten (€/100 km)",
+    average_days_since_last_refueling: "Durchschnittliche Tage zwischen Tankvorgängen",
+    all_averages: "Alle Durchschnittswerte",
     invalid_refueling: "Gib eine positive Literzahl und die Tageskilometer ein. Liegt ein vorheriger Kilometerstand vor, reicht der aktuelle Kilometerstand. Gib Kosten in Euro und Cent an.",
     non_monotonic: "Der Kilometerstand darf zwischen Tankvorgängen nicht sinken.",
     fuel_history_too_long: "Zwischen dem ersten und dem letzten Eintrag dürfen höchstens 100 Jahre liegen. Prüfe beide Datumsangaben.",
@@ -124,6 +134,12 @@ export function renderFuelFields(host, types, draft = {}) {
         value="${host._escapeAttribute(draft.trip_distance ?? "")}" />
     </label>
     <label class="fuel-detail">
+      <span>${t.days_since_last_refueling}</span>
+      <input id="days_since_last_refueling" inputmode="decimal" autocomplete="off"
+        placeholder="${t.automaticDays}" title="${t.automaticDays}"
+        value="${host._escapeAttribute(draft.days_since_last_refueling ?? "")}" />
+    </label>
+    <label class="fuel-detail">
       <span>${t.fuel_type}</span>
       <input id="fuel_type" list="fuel-types" maxlength="255"
         autocomplete="off" value="${host._escapeAttribute(draft.fuel_type ?? "")}" />
@@ -151,7 +167,7 @@ export function renderFuelFields(host, types, draft = {}) {
 }
 
 /**
- * Read the receipt, omitting blank optional fields and preserving zero amounts.
+ * Read the receipt, omitting blank optional fields and preserving zero values.
  * @param {object} host Card or panel supplying locale-aware number parsing.
  * @returns {object|null} Numeric inputs for the WebSocket request, or null on invalid input.
  */
@@ -161,7 +177,7 @@ export function parseFuelFields(host) {
   if (fuelType) {
     fields.fuel_type = fuelType;
   }
-  for (const key of ["trip_distance", "liters", "amount"]) {
+  for (const key of ["trip_distance", "days_since_last_refueling", "liters", "amount"]) {
     const raw = host.shadowRoot.querySelector(`#${key}`).value;
     if (key !== "liters" && !raw.trim()) {
       continue;

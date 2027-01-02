@@ -13,13 +13,16 @@ const METER_ICONS = {
 const METER_TYPE_ORDER = Object.keys(METER_ICONS);
 
 const FUEL_RECEIPT_FIELDS = [
-  "distance", "liters", "amount", "fuel_type",
+  "distance", "days_since_last_refueling", "liters", "amount", "fuel_type",
   "consumption", "price_per_liter", "cost_per_100km",
 ];
 const FUEL_HISTORY_GROUPS = [
   ["value", ...FUEL_RECEIPT_FIELDS],
   ["total_liters", "total_amount", "total_distance"],
-  ["average_consumption", "average_price_per_liter", "average_cost_per_100km"],
+  [
+    "average_consumption", "average_price_per_liter", "average_cost_per_100km",
+    "average_days_since_last_refueling", "all_averages",
+  ],
 ];
 
 const ICONS = {
@@ -2063,8 +2066,11 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         <div class="table-header" role="row">
           <div role="columnheader">${this._escape(t.dateTime)}</div>
           <div role="columnheader" class="reading-unit">${this._escape(primaryLabel)}</div>
-          ${labels.map((label) =>
-            `<div role="columnheader" class="reading-unit">${this._escape(label)}</div>`
+          ${labels.map((label, index) =>
+            fuel && fields[index] === "days_since_last_refueling"
+              ? `<div role="columnheader" class="reading-unit" title="${this._escapeAttribute(label)}"
+                  aria-label="${this._escapeAttribute(label)}">${this._escape(t.days)}</div>`
+              : `<div role="columnheader" class="reading-unit">${this._escape(label)}</div>`
           ).join("")}
           ${fuel ? `<div role="columnheader" class="reading-unit full-tank-cell">${this._escape(t.full)}</div>` : ""}
           ${this._data.finalized ? "" : `
@@ -2379,6 +2385,8 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         initial: reading.initial === true,
         full_tank: reading.full_tank,
         trip_distance: reading.trip_distance == null ? "" : this._formatInputNumber(reading.trip_distance),
+        days_since_last_refueling: reading.days_automatic || reading.days_since_last_refueling == null
+          ? "" : this._formatInputNumber(reading.days_since_last_refueling),
         liters: reading.liters == null ? "" : this._formatInputNumber(reading.liters),
         amount: reading.amount == null ? "" : this._formatInputNumber(reading.amount),
         fuel_type: reading.fuel_type ?? "",
@@ -2650,7 +2658,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
   }
 
   /**
-   * Group the available history links by receipt, total and average measurements.
+   * Group history links by measurement and include the shared averages link for comparisons.
    *
    * @param {object} urls History URLs keyed by vehicle sensor field.
    * @returns {string} Linked rows or an empty string.
@@ -2968,8 +2976,13 @@ class ManualEnergyMeteringPanel extends HTMLElement {
         gap: 16px;
         align-items: start;
       }
-      .fuel-form { grid-template-columns: repeat(2, minmax(0, 1fr)) min(54%, 25rem); }
-      .fuel-form label { min-width: 0; }
+      .fuel-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      @media (min-width: 1120px) {
+        .fuel-form { grid-template-columns: repeat(2, minmax(0, 1.3fr)) repeat(2, minmax(0, 1fr)); }
+        .fuel-form label:has(#trip_distance) { grid-column: span 2; }
+      }
+      .fuel-form label, .fuel-form input { min-width: 0; }
+      .fuel-form input::placeholder { font-size: 0.85rem; }
       .fuel-volume { min-width: 0; }
       .full-tank-option { display: flex; align-items: center; margin-top: 8px; }
       .full-tank-option input, .full-tank-cell input {
@@ -3241,7 +3254,7 @@ class ManualEnergyMeteringPanel extends HTMLElement {
       }
       .with-converted-values.with-actions { --actions-column: var(--actions-width); }
       .fuel-table {
-        --reading-columns: minmax(0, 1.4fr) repeat(8, minmax(0, 1fr)) 42px;
+        --reading-columns: minmax(0, 1.4fr) repeat(9, minmax(0, 1fr)) 42px;
         overflow-wrap: anywhere;
       }
       .fuel-table.with-actions { --actions-column: 90px; }

@@ -8,6 +8,7 @@ import re
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
+from operator import attrgetter
 from typing import Any
 
 from homeassistant.components.file_upload import process_uploaded_file
@@ -75,6 +76,13 @@ _FUEL_CODES = {name: code for code, name in _FUEL_NAMES.items()}
 _TIME = re.compile(
     r"(?<!\w)(?<!\d:)([0-9]{1,2}):([0-9]{2})(?:Uhr\b|(?![\w:]))", re.IGNORECASE
 )
+_DAY_NUMBER = r"[+-]?(?:[0-9]+(?:[.,][0-9]+)?|[.,][0-9]+)"
+_DAY_LABEL = r"seit\s+(?:dem\s+)?letzten\s+(?:Tankvorgang|Tanken)\b"
+_DAYS = re.compile(
+    rf"(?<![\w.,+-])({_DAY_NUMBER})\s*Tage?\b(?:\s+{_DAY_LABEL}|(?=\s*(?:$|[;,.!?)])))"
+    rf"|\bTage?\s+{_DAY_LABEL}\s*[:=]\s*({_DAY_NUMBER})(?!\w|[.,]\d)",
+    re.IGNORECASE,
+)
 _COLUMN_ALIASES = {
     "tachostand": "km-stand",
     "distanz": "teil-km",
@@ -118,8 +126,22 @@ def _csv_cell(column: str, value: str) -> str:
     return value
 
 
+def _day_overrides(readings: Sequence[FuelReading]) -> dict[datetime, float]:
+    """Compare exact purchase times before the CSV drops seconds and reverses the order."""
+    overrides = {}
+    previous = None
+    for reading in sorted(readings, key=attrgetter("timestamp")):
+        if reading.liters is None:
+            continue
+        days = reading.days_since_last_refueling
+        if days is not None and days != reading.elapsed_days(previous):
+            overrides[reading.timestamp] = days
+        previous = reading.timestamp
+    return overrides
+
+
 def export_fuel_csv(readings: Sequence[FuelReading]) -> str:
-    """Export all receipts in local time, leaving unused columns empty.
+    """Export local times and include differing day intervals in the remarks.
 
     Raise CsvTransferError if the file would exceed the import limits.
     """
@@ -128,6 +150,7 @@ def export_fuel_csv(readings: Sequence[FuelReading]) -> str:
     output = io.StringIO(newline="")
     output.write(";".join(FUEL_CSV_COLUMNS) + "\r\n")
     zone = dt_util.get_default_time_zone()
+    overrides = _day_overrides(readings)
     # Keep chronological order within a minute when two purchases lose their seconds.
     ordered = sorted(
         readings,
@@ -137,6 +160,10 @@ def export_fuel_csv(readings: Sequence[FuelReading]) -> str:
     for reading in ordered:
         point = reading.timestamp.astimezone(zone)
         kind = "1" if reading.full_tank else "2"
+        remark = point.strftime("%H:%M Uhr")
+        if (days := overrides.get(reading.timestamp)) is not None:
+            unit = "Tag" if days == 1 else "Tage"
+            remark += f"; {_format_number(days)} {unit} seit dem letzten Tankvorgang"
         row = {
             "Datum": point.strftime("%d.%m.%Y"),
             "Km-Stand": _format_number(reading.value),
@@ -146,7 +173,7 @@ def export_fuel_csv(readings: Sequence[FuelReading]) -> str:
             "Währung": "EUR" if reading.amount is not None else "",
             "Tankart": "3" if reading.liters is None else kind,
             "Kraftstoff": _fuel_code(reading.fuel_type),
-            "Bemerkung": point.strftime("%H:%M Uhr"),
+            "Bemerkung": remark,
         }
         cells = (_csv_cell(column, row.get(column, "")) for column in FUEL_CSV_COLUMNS)
         output.write(";".join(cells) + "\r\n")
@@ -169,6 +196,19 @@ def _remark_time(remark: str, line: int) -> tuple[int, int] | None:
     return next(iter(times), None)
 
 
+def _remark_days(remark: str, line: int) -> float | None:
+    """Read an explicit interval from free text and reject conflicting day counts."""
+    try:
+        days = {
+            _number(match[1] or match[2]) for match in _DAYS.finditer(remark)
+        }
+    except ValueError as err:
+        raise CsvTransferError("fuel_csv_invalid_days", str(line)) from err
+    if len(days) > 1:
+        raise CsvTransferError("fuel_csv_invalid_days", str(line))
+    return next(iter(days), None)
+
+
 def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
     """Decode full (1), partial (2) and initial (3) entries, skipping invalidated rows."""
     kind = row.get("tankart")
@@ -176,7 +216,8 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
         return None
     if kind and kind not in {"1", "2", "3"}:
         raise CsvTransferError("fuel_csv_invalid", str(line))
-    clock = _remark_time(row.get("bemerkung", ""), line)
+    remark = row.get("bemerkung", "")
+    clock = _remark_time(remark, line)
     hour, minute = clock or (12, 0)
     try:
         zone = dt_util.get_default_time_zone()
@@ -211,6 +252,7 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
         "time_from_csv": clock is not None,
         "value": odometer,
         "trip_distance": None if initial else trip,
+        "days_since_last_refueling": None if initial else _remark_days(remark, line),
         "liters": None if initial else liters,
         "amount": None if initial else amount,
         "fuel_type": fuel_type,
@@ -220,7 +262,7 @@ def _parse_row(row: dict[str, str], line: int) -> dict[str, Any] | None:
 
 
 def parse_fuel_csv(content: str, *, existing: bool = False) -> list[FuelReading]:
-    """Validate a vehicle export and use local times from the remarks when present.
+    """Read local times and optional day intervals from a vehicle export.
 
     For an existing vehicle, defer trip validation until the stored history is available.
     """

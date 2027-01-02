@@ -53,7 +53,7 @@ In a German-language Home Assistant interface, the integration is displayed as
 | Electricity | `cal`, `Gcal`, `GJ`, `GWh`, `J`, `kcal`, `kJ`, `kWh`, `Mcal`, `MJ`, `mWh`, `MWh`, `thm`, `TWh`, `Wh` | Main electricity meter for consumption and/or feed-in, PV generation |
 | Gas | `CCF`, `ft³`, `L`, `MCF`, `m³`, plus all the electricity units above | Gas heating, district heating station |
 | Water | `CCF`, `ft³`, `gal`, `L`, `MCF`, `m³` | Main water meter, garden water meter |
-| Vehicle | `km`, `L`, `€`, `L/100 km`, `€/L` | Refueling a car with a combustion engine |
+| Vehicle | `km`, `d`, `L`, `€`, `L/100 km`, `€/L` | Refueling a car with a combustion engine |
 
 `gal` denotes US gallons and `thm` denotes US therms.
 
@@ -208,6 +208,16 @@ trip distance. Manually entered distances take precedence. Inserting, editing
 or deleting a refueling recalculates automatic distances. Consumption and cost
 per 100 km require a positive total distance for the refueling interval.
 
+Enter a decimal such as **1.5** in **Days since last refueling**, or leave
+the field blank to calculate the elapsed time between the two refuelings.
+36 hours equals 1.5 days. The first refueling has no interval unless you
+enter one. A starting odometer reading only establishes the baseline for distance.
+
+When editing, a blank field means the interval is automatic. Inserting,
+moving or deleting a refueling recalculates affected automatic intervals
+and preserves manual entries. Clear the field and save to switch back to
+automatic calculation.
+
 **Full tank** is checked by default. Clear it for a partial refueling.
 Consumption and cost per 100 km stay blank until the next full tank. The
 integration then adds the liters, costs and trip distances for the consecutive
@@ -226,15 +236,21 @@ For a trip of 500 km with 40 L costing €68.40, the table shows **8 L/100 km**
 (`40 ÷ 500 × 100`), **€1.71/L** (`68.40 ÷ 40`) and **€13.68/100 km**
 (`68.40 ÷ 500 × 100`).
 
-Each vehicle has 14 sensors for the odometer, trip distance, fuel volume,
+Each vehicle has 16 sensors for the odometer, trip distance, days since
+the previous refueling, fuel volume,
 receipt total, fuel type, consumption, price per liter, cost per 100 km,
 **total fuel volume**,
 **total fuel cost**, **total distance driven**, **average fuel consumption**,
-**average price per liter** and **average cost per 100 km**.
+**average price per liter**, **average cost per 100 km** and **average days
+between refuelings**.
 
 After updating and restarting Home Assistant, the integration automatically
-adds the new sensors to existing vehicles and builds their full history
-from the saved refuelings.
+adds the new sensors to existing vehicles, fills in missing intervals once
+even for finalized vehicles, and builds the full history.
+
+At each refueling, the integration divides the sum of known intervals in
+days by their count, including partial refuelings. For example, intervals
+of 1.5 and 3 days give an average of 2.25 days.
 
 Total distance adds up the entered and calculated trip distances from the
 first refueling onward. All receipts contribute to total fuel volume.
@@ -259,17 +275,22 @@ calculated values.
 
 With at least two enabled vehicles, the vehicle overview shows available
 history links under **Compare vehicles** and **All vehicles combined**.
-Under **Compare vehicles**, you can compare all 14 sensors, including odometer,
-distance, fuel volume, receipt total, fuel type, consumption, price per liter,
-cost per 100 km, running totals and averages. Each link appears once at least
-two enabled vehicles have data and an enabled sensor for that measurement.
-Home Assistant History shows those vehicles together.
+Under **Compare vehicles**, you can compare all 16 sensors. Each measurement
+has a link once at least two enabled vehicles have data and an enabled sensor
+for it. Select **All averages** to open the available averages for consumption,
+price per liter, cost per 100 km and days between refuelings together in
+Home Assistant History.
 
-The first enabled vehicle creates six shared sensors. Search for **All vehicles**
+The first enabled vehicle creates eight shared sensors. Search for **All vehicles**
 under **Settings → Devices & services → Entities** to find total fuel volume (L),
 total fuel cost (€), total distance (km), average fuel consumption (L/100 km),
-average price per liter (€/L) and average cost per 100 km (€/100 km).
+average price per liter (€/L), average cost per 100 km (€/100 km), days since
+the previous refueling and average days between refuelings.
 **All vehicles combined** in the vehicle overview links to their histories.
+
+The fleet shows the days since the previous refueling of the same vehicle
+at each stop. The fleet average counts each known interval across enabled
+vehicles once, including simultaneous refuelings.
 
 The sensors update automatically when you change receipts or enable or disable
 vehicles. Partial refuelings immediately contribute to the totals. A full tank
@@ -281,7 +302,8 @@ purchase with a known amount.
 For automations, use `manual_energy_metering.add_refueling` with
 `config_entry_id`, `timestamp`, `liters` and `trip_distance`. If the previous entry
 has an odometer reading, you can supply `odometer` in place of `trip_distance`.
-`amount` and `fuel_type` are optional. Set `full_tank` to `false` for a partial
+`days_since_last_refueling`, `amount` and `fuel_type` are optional.
+Set `full_tank` to `false` for a partial
 refueling. It defaults to `true`. Adding a refueling at the same timestamp
 replaces the previous entry. Use `manual_energy_metering.delete_reading`
 with the stored timestamp to remove it.
@@ -299,6 +321,18 @@ and `18:47` within free text such as `Refueled at 18:47 Uhr on the way home`.
 If a remark contains different times, the import reports the affected line.
 It sets seconds to zero for new entries and assigns
 distinct seconds to entries in the same minute. It preserves stored times.
+
+When the interval matches the elapsed time between consecutive refuelings,
+`Bemerkung` contains only the time. For a different interval, the export
+writes a remark such as `18:47 Uhr; 2,50 Tage seit dem letzten Tankvorgang`.
+It also includes any interval entered for the first refueling.
+
+The import reads the day count from free text, including
+`Tage seit dem letzten Tankvorgang: 2.5`. When the remark omits the count,
+the integration calculates the interval from the timestamps. Reimporting
+an explicit count can replace an automatic interval. Existing manual values
+take precedence. The import reports the line if a remark contains conflicting
+day counts.
 
 Choose **Import refuelings** when creating a vehicle. For an existing vehicle,
 open the integration under **Settings → Devices & services** and select

@@ -4,6 +4,78 @@
     "sensor": {
       "cumulative_consumption": {
         "name": "Cumulative consumption"
+      },
+      "odometer": {
+        "name": "Odometer"
+      },
+      "distance": {
+        "name": "Trip distance"
+      },
+      "days_since_last_refueling": {
+        "name": "Days since the last refueling"
+      },
+      "liters": {
+        "name": "Fuel volume"
+      },
+      "amount": {
+        "name": "Receipt total"
+      },
+      "fuel_type": {
+        "name": "Fuel type"
+      },
+      "consumption": {
+        "name": "Fuel consumption"
+      },
+      "price_per_liter": {
+        "name": "Price per liter"
+      },
+      "cost_per_100km": {
+        "name": "Cost per 100 km"
+      },
+      "total_liters": {
+        "name": "Total fuel volume"
+      },
+      "total_amount": {
+        "name": "Total fuel cost"
+      },
+      "total_distance": {
+        "name": "Total distance driven"
+      },
+      "average_days_since_last_refueling": {
+        "name": "Average days between refuelings"
+      },
+      "average_consumption": {
+        "name": "Average fuel consumption"
+      },
+      "average_price_per_liter": {
+        "name": "Average price per liter"
+      },
+      "average_cost_per_100km": {
+        "name": "Average cost per 100 km"
+      },
+      "fleet_days_since_last_refueling": {
+        "name": "All vehicles Days since the last refueling"
+      },
+      "fleet_total_liters": {
+        "name": "All vehicles total fuel volume"
+      },
+      "fleet_total_amount": {
+        "name": "All vehicles total fuel cost"
+      },
+      "fleet_total_distance": {
+        "name": "All vehicles total distance"
+      },
+      "fleet_average_days_since_last_refueling": {
+        "name": "All vehicles Average days between refuelings"
+      },
+      "fleet_average_consumption": {
+        "name": "All vehicles average fuel consumption"
+      },
+      "fleet_average_price_per_liter": {
+        "name": "All vehicles average price per liter"
+      },
+      "fleet_average_cost_per_100km": {
+        "name": "All vehicles average cost per 100 km"
       }
     }
   },
@@ -19,7 +91,7 @@
       },
       "manual": {
         "title": "Create a manual meter",
-        "description": "Create one entity for this utility meter.",
+        "description": "Choose a utility meter or a vehicle to track refuelings.",
         "data": {
           "name": "Name",
           "meter_type": "Meter type"
@@ -80,14 +152,52 @@
           "gas_calorific_value": "Use the calorific value from the gas bill for conversions between volume and energy.",
           "gas_correction_factor": "Use the volume correction factor from the gas bill for the relevant period."
         }
+      },
+      "vehicle": {
+        "title": "Configure vehicle",
+        "data": {
+          "name": "Name",
+          "finalized": "Finalize vehicle",
+          "fuel_csv": "CSV file (optional)"
+        },
+        "data_description": {
+          "finalized": "Prevent adding, editing, deleting and importing refuelings. Turn this off and save to allow changes again.",
+          "fuel_csv": "Add refuelings and fill in missing details while preserving existing values and times. Use UTF-8, semicolons, dates in DD.MM.YYYY format, times in Bemerkung as HH:MM and costs in EUR."
+        }
+      },
+      "fuel_import": {
+        "title": "Import refuelings",
+        "description": "Select a CSV file with your refuelings or leave the field empty to start with an empty vehicle. The import reads the time from the Bemerkung column. For entries without a time, it assigns times starting at noon in odometer order.",
+        "data": {
+          "fuel_csv": "CSV file (optional)"
+        },
+        "data_description": {
+          "fuel_csv": "Use UTF-8, semicolons, dates in DD.MM.YYYY format, times in Bemerkung as HH:MM and costs in EUR."
+        }
       }
     },
     "error": {
       "invalid_url": "Enter a valid HTTP or HTTPS provider address.",
       "required": "This field is required.",
-      "invalid_gas_conversion": "Enter a positive, finite calorific value and volume correction factor."
+      "invalid_gas_conversion": "Enter a positive, finite calorific value and volume correction factor.",
+      "fuel_csv_header": "Include Datum, Spritmenge and either Teil-Km or Km-Stand in the CSV header.",
+      "fuel_csv_unavailable": "Load the vehicle in Home Assistant before importing refuelings.",
+      "vehicle_finalized": "Turn off Finalize vehicle and save before importing refuelings.",
+      "fuel_csv_ambiguous": "The match is ambiguous. Add trip distances or check the odometer readings for refuelings on the same day.",
+      "fuel_history_too_long": "The first and last entries must be no more than 100 years apart. Check both dates.",
+      "fuel_csv_invalid": "Check the date, time, values and column count on line {line}.",
+      "fuel_csv_multiple_times": "The remark on line {line} contains different times. Keep only the refueling time.",
+      "fuel_csv_invalid_days": "Check the days in the remark on line {line}. Enter one non-negative value, for example 2,5 Tage seit dem letzten Tankvorgang.",
+      "fuel_csv_currency": "Line {line} uses a different currency. Enter the cost in EUR.",
+      "fuel_csv_fuel_type": "Check the fuel code on line {line}.",
+      "fuel_csv_size": "Choose a non-empty CSV file up to 20 MiB with at most 100,000 records.",
+      "fuel_csv_encoding": "Save the CSV file as UTF-8.",
+      "fuel_csv_empty": "The CSV contains no valid records.",
+      "fuel_csv_readings": "Each refueling needs a trip distance or two consecutive odometer readings. Check the odometer sequence, fuel volumes and costs.",
+      "fuel_csv_upload": "Upload the CSV file again."
     },
     "abort": {
+      "fuel_csv_imported": "Refuelings added: {added}\nUpdated: {updated}\nUnchanged: {unchanged}",
       "reconfigure_successful": "The meter settings were updated.",
       "statistics_exported": "The meter data was exported."
     }
@@ -122,6 +232,12 @@
     },
     "timestamp_exists": {
       "message": "Another reading already exists at the selected date and time."
+    },
+    "fuel_history_too_long": {
+      "message": "The first and last entries must be no more than 100 years apart. Check both dates."
+    },
+    "invalid_refueling": {
+      "message": "Select a vehicle and enter a positive fuel volume and a trip distance. With a previous odometer reading, you can enter the current reading instead. Enter any cost in euros and cents."
     }
   },
   "selector": {
@@ -129,7 +245,46 @@
       "options": {
         "electricity": "Electricity",
         "gas": "Gas",
-        "water": "Water"
+        "water": "Water",
+        "fuel": "Vehicle (refueling)"
+      }
+    }
+  },
+  "services": {
+    "add_refueling": {
+      "name": "Add refueling",
+      "description": "Record or correct a refueling for a vehicle that has not been finalized.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Vehicle"
+        },
+        "timestamp": {
+          "name": "Date and time"
+        },
+        "odometer": {
+          "name": "Odometer"
+        },
+        "trip_distance": {
+          "name": "Trip distance",
+          "description": "Required unless the trip can be calculated from the current and previous odometer readings."
+        },
+        "days_since_last_refueling": {
+          "name": "Days since the last refueling",
+          "description": "Leave blank to calculate the elapsed days from the previous refueling."
+        },
+        "liters": {
+          "name": "Fuel volume"
+        },
+        "full_tank": {
+          "name": "Full tank",
+          "description": "Clear this option for a partial refueling. Consumption and cost per 100 km are calculated at the next full tank."
+        },
+        "amount": {
+          "name": "Receipt total"
+        },
+        "fuel_type": {
+          "name": "Fuel type"
+        }
       }
     }
   }

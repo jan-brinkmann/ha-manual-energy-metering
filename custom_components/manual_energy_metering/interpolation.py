@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import math
 from operator import attrgetter
+from typing import ClassVar, Generic, TypeVar
 
 ONE_HOUR = timedelta(hours=1)
 LATEST_READINGS_PAGE_SIZE = 10
@@ -19,12 +20,19 @@ class DuplicateTimestampError(ValueError):
     """Raised when moving a reading onto another existing reading."""
 
 
-@dataclass(frozen=True, slots=True)
-class Reading:
-    """A meter reading at an exact point in time."""
+_ValueT = TypeVar("_ValueT", bound=float | None)
 
+
+@dataclass(frozen=True, slots=True)
+class Reading(Generic[_ValueT]):
+    """A timestamped reading, with optional values for vehicle odometer gaps."""
+
+    allow_missing: ClassVar[bool] = False
     timestamp: datetime
-    value: float
+    value: _ValueT
+
+
+_ReadingT = TypeVar("_ReadingT", bound=Reading[float | None])
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,31 +59,40 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def validate_readings(readings: Iterable[Reading]) -> list[Reading]:
-    """Sort and validate a sequence of readings."""
+def validate_readings(readings: Iterable[_ReadingT]) -> list[_ReadingT]:
+    """Sort readings and check monotonicity across all known register values."""
     ordered = sorted(
         (
-            Reading(_as_utc(reading.timestamp), float(reading.value))
+            replace(
+                reading,
+                timestamp=_as_utc(reading.timestamp),
+                value=float(reading.value) if reading.value is not None else None,
+            )
             for reading in readings
         ),
         key=lambda reading: reading.timestamp,
     )
 
-    previous: Reading | None = None
+    previous_timestamp = None
+    previous_value = None
     for reading in ordered:
+        if reading.timestamp == previous_timestamp:
+            raise ValueError("Only one reading is allowed per timestamp")
+        previous_timestamp = reading.timestamp
+        if reading.value is None:
+            if not reading.allow_missing:
+                raise ValueError("A meter reading is required")
+            continue
         if not math.isfinite(reading.value) or reading.value < 0:
             raise ValueError("Meter readings must be finite and non-negative")
-        if previous is not None:
-            if reading.timestamp == previous.timestamp:
-                raise ValueError("Only one reading is allowed per timestamp")
-            if reading.value < previous.value:
-                raise ValueError("Meter readings must not decrease")
-        previous = reading
+        if previous_value is not None and reading.value < previous_value:
+            raise ValueError("Meter readings must not decrease")
+        previous_value = reading.value
 
     return ordered
 
 
-def upsert_reading(readings: Iterable[Reading], reading: Reading) -> list[Reading]:
+def upsert_reading(readings: Iterable[_ReadingT], reading: _ReadingT) -> list[_ReadingT]:
     """Insert or replace one reading and validate the resulting timeline."""
     by_timestamp = {item.timestamp: item for item in readings}
     by_timestamp[reading.timestamp] = reading
@@ -83,8 +100,8 @@ def upsert_reading(readings: Iterable[Reading], reading: Reading) -> list[Readin
 
 
 def remove_reading(
-    readings: Iterable[Reading], timestamp: datetime
-) -> tuple[list[Reading], Reading]:
+    readings: Iterable[_ReadingT], timestamp: datetime
+) -> tuple[list[_ReadingT], _ReadingT]:
     """Remove and return the reading at an exact timestamp."""
     point = _as_utc(timestamp)
     ordered = validate_readings(readings)
@@ -95,8 +112,8 @@ def remove_reading(
 
 
 def replace_reading(
-    readings: Iterable[Reading], original_timestamp: datetime, reading: Reading
-) -> tuple[list[Reading], Reading]:
+    readings: Iterable[_ReadingT], original_timestamp: datetime, reading: _ReadingT
+) -> tuple[list[_ReadingT], _ReadingT]:
     """Replace one reading while preserving a unique, monotonic timeline."""
     updated, original = remove_reading(readings, original_timestamp)
     point = _as_utc(reading.timestamp)
@@ -104,13 +121,13 @@ def replace_reading(
         item.timestamp == point for item in updated
     ):
         raise DuplicateTimestampError(point)
-    updated.append(Reading(point, float(reading.value)))
+    updated.append(reading)
     return validate_readings(updated), original
 
 
 def paginate_readings(
-    readings: Sequence[Reading], requested_page: int | None = None
-) -> tuple[list[Reading], int, int]:
+    readings: Sequence[_ReadingT], requested_page: int | None = None
+) -> tuple[list[_ReadingT], int, int]:
     """Return one reverse-chronological page and its pagination metadata."""
     ordered = list(reversed(validate_readings(readings)))
     archived_count = max(0, len(ordered) - LATEST_READINGS_PAGE_SIZE)
@@ -169,7 +186,7 @@ def _interpolate_ordered(
     previous = ordered[current_index - 1]
     duration = (current.timestamp - previous.timestamp).total_seconds()
     elapsed = (point - previous.timestamp).total_seconds()
-    return previous.value + (current.value - previous.value) * elapsed / duration
+    return previous.value + (current.value - previous.value) * (elapsed / duration)
 
 
 def _hourly_consumption_at(

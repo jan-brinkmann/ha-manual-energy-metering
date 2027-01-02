@@ -45,7 +45,7 @@ async def _stream_event(
 
 
 class VisionRecognitionView(HomeAssistantView):
-    """Accept one original image and return a recognized meter value."""
+    """Accept a utility meter photograph and return a recognized meter value."""
 
     url = VISION_RECOGNIZE_URL
     name = f"api:{DOMAIN}:recognize"
@@ -85,7 +85,11 @@ class VisionRecognitionView(HomeAssistantView):
                 "The selected meter is not loaded.",
                 HTTPStatus.CONFLICT,
             )
-        if entity_entry.unique_id != entry.data[CONF_METER_ID]:
+        meter = entry.runtime_data
+        if (
+            not isinstance(meter, ManualEnergyMetering)
+            or entity_entry.unique_id != entry.data[CONF_METER_ID]
+        ):
             return _error_response(
                 "entity_not_found",
                 "Select the primary meter entity.",
@@ -123,7 +127,6 @@ class VisionRecognitionView(HomeAssistantView):
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 )
 
-        meter: ManualEnergyMetering = entry.runtime_data
         stream = web.StreamResponse(
             status=HTTPStatus.OK,
             headers={

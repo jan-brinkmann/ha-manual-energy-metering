@@ -17,9 +17,11 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import (
     AddConfigEntryEntitiesCallback,
+    AddEntitiesCallback,
     async_get_current_platform,
 )
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.util import dt as dt_util
 from homeassistant.util import slugify
 
@@ -46,10 +48,28 @@ from .const import (
     SECONDARY_UNIT_ID_SUFFIXES,
 )
 from .csv_transfer import meter_unit_class
+from .fuel import FuelMeter
+from .fuel_fleet import DATA_FLEET
+from .fuel_sensor import FLEET_SENSORS, FUEL_SENSORS, FuelSensor
 from .meter import ManualEnergyMetering
 
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
+
+
+async def async_setup_platform(
+    hass: HomeAssistant,
+    config: ConfigType,
+    async_add_entities: AddEntitiesCallback,
+    discovery_info: DiscoveryInfoType | None = None,
+) -> None:
+    """Register shared fleet sensors outside individual vehicle config entries."""
+    if discovery_info and discovery_info.get(DATA_FLEET):
+        fleet = hass.data[DOMAIN][DATA_FLEET]
+        await async_get_current_platform().async_add_entities(
+            [FuelSensor(fleet, item) for item in FLEET_SENSORS]
+        )
+        fleet.async_fleet_sensors_added()
 
 
 async def async_setup_entry(
@@ -57,8 +77,11 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up the meter sensors and reconcile optional secondary units."""
-    meter: ManualEnergyMetering = entry.runtime_data
+    """Set up vehicle sensors or reconcile the utility meter's secondary units."""
+    meter: ManualEnergyMetering | FuelMeter = entry.runtime_data
+    if isinstance(meter, FuelMeter):
+        async_add_entities([FuelSensor(meter, item) for item in FUEL_SENSORS])
+        return
     platform = async_get_current_platform()
     registry = er.async_get(hass)
 

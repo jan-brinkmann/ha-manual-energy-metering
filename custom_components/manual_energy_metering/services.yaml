@@ -25,9 +25,80 @@ add_reading:
       selector:
         datetime:
 
+add_refueling:
+  name: Add refueling
+  description: Record or correct a refueling for a vehicle that has not been finalized.
+  fields:
+    config_entry_id:
+      name: Vehicle
+      required: true
+      selector:
+        config_entry:
+          integration: manual_energy_metering
+    timestamp:
+      name: Date and time
+      required: true
+      selector:
+        datetime:
+    odometer:
+      name: Odometer
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+          unit_of_measurement: km
+    trip_distance:
+      name: Trip distance
+      description: Required unless the trip can be calculated from the current and previous odometer readings.
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+          unit_of_measurement: km
+    days_since_last_refueling:
+      name: Days since the last refueling
+      description: Leave blank to calculate the elapsed days from the previous refueling.
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+          unit_of_measurement: d
+    liters:
+      name: Fuel volume
+      required: true
+      selector:
+        number:
+          min: 0
+          step: any
+          mode: box
+          unit_of_measurement: L
+    full_tank:
+      name: Full tank
+      description: Clear this option for a partial refueling. Consumption and cost per 100 km are calculated at the next full tank.
+      default: true
+      selector:
+        boolean:
+    amount:
+      name: Receipt total
+      selector:
+        number:
+          min: 0
+          step: 0.01
+          mode: box
+          unit_of_measurement: €
+    fuel_type:
+      name: Fuel type
+      selector:
+        select:
+          options: ["Super E5", "Super E10", "Super Plus", "Diesel", "HVO100", "LPG", "E85"]
+          custom_value: true
+
 delete_reading:
   name: Delete meter reading
-  description: Delete a reading from an active meter and update the affected statistics.
+  description: Delete a reading or refueling from an active entry and update the affected history.
   fields:
     config_entry_id:
       name: Meter

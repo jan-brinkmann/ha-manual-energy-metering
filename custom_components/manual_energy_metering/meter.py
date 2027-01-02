@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
 from itertools import batched
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from homeassistant.components.energy.data import async_get_manager
 from homeassistant.components.recorder.const import DOMAIN as RECORDER_DOMAIN
@@ -139,30 +139,212 @@ class ReadingError(ValueError):
         self.translation_key = translation_key
 
 
-class ManualEnergyMetering:
-    """Hold one manual meter's readings and Energy Dashboard statistics."""
+_ReadingT = TypeVar("_ReadingT", bound=Reading[float | None])
+
+
+class ReadingHistory(Generic[_ReadingT]):
+    """Keep a chronological series and notify its sensors when it changes."""
+
+    def __init__(self, name: str) -> None:
+        """Start with an empty timeline and no listeners."""
+        self.name = name
+        self._readings: list[_ReadingT] = []
+        self._listeners: set[Callable[[], None]] = set()
+
+    @property
+    def readings(self) -> tuple[_ReadingT, ...]:
+        """Return an immutable snapshot of readings."""
+        return tuple(self._readings)
+
+    @property
+    def latest_reading(self) -> _ReadingT | None:
+        """Return the chronologically latest reading."""
+        return self._readings[-1] if self._readings else None
+
+    @callback
+    def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Register an update listener."""
+        self._listeners.add(listener)
+
+        @callback
+        def remove_listener() -> None:
+            """Unregister the listener created by the enclosing call."""
+            self._listeners.discard(listener)
+
+        return remove_listener
+
+    def _notify_listeners(self) -> None:
+        """Notify all sensors after a history change."""
+        for listener in tuple(self._listeners):
+            try:
+                listener()
+            except Exception:
+                _LOGGER.exception("Could not notify a reading listener for %s", self.name)
+
+
+class BaseMeter(ReadingHistory[_ReadingT]):
+    """Own a timestamped reading timeline, its persistent store and write lock."""
 
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, name: str
     ) -> None:
-        """Initialize a meter."""
+        """Initialize the shared reading store."""
+        super().__init__(name)
         self.hass = hass
         self.entry = entry
-        self.name = name
         self.meter_id: str = entry.data[CONF_METER_ID]
         self.meter_type: str = entry.data[CONF_METER_TYPE]
         self.unit: str = entry.data[CONF_UNIT]
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{self.meter_id}"
+        )
+        self._lock = asyncio.Lock()
+
+    async def async_wait_for_pending_writes(self) -> None:
+        """Let in-flight reading and option writes finish before a reload."""
+        async with self._lock:
+            return
+
+    @property
+    def finalized(self) -> bool:
+        """Read the current entry setting, including changes pending a reload."""
+        return self.entry.data.get(CONF_FINALIZED, False)
+
+    def _require_active(self) -> None:
+        """Raise ReadingError before changing readings or adding a secondary unit."""
+        if self.finalized:
+            raise ReadingError(
+                "meter_finalized", "This meter has been finalized."
+            )
+
+    async def async_add_reading(
+        self, value: Any, timestamp: Any, *, fields: dict[str, Any] | None = None
+    ) -> _ReadingT:
+        """Insert or correct a reading, returning the saved values."""
+        reading = self._make_reading(value, timestamp, fields)
+
+        async with self._lock:
+            self._require_active()
+            try:
+                updated = upsert_reading(self._readings, reading)
+            except ValueError as err:
+                raise ReadingError("non_monotonic", str(err)) from err
+            await self._async_save_readings(updated, changed=reading.timestamp)
+
+            return self._saved_reading(reading.timestamp)
+
+    async def async_update_reading(
+        self, original_timestamp: Any, value: Any, timestamp: Any, *,
+        fields: dict[str, Any] | None = None,
+    ) -> _ReadingT:
+        """Atomically update one existing reading."""
+        original = self._normalize_timestamp(original_timestamp)
+
+        async with self._lock:
+            reading = self._make_replacement(original, value, timestamp, fields)
+            self._require_active()
+            try:
+                updated, _ = replace_reading(
+                    self._readings, original, reading
+                )
+            except KeyError as err:
+                raise ReadingError(
+                    "reading_not_found", "No reading exists at this timestamp"
+                ) from err
+            except DuplicateTimestampError as err:
+                raise ReadingError(
+                    "timestamp_exists",
+                    "Another reading already exists at the selected timestamp",
+                ) from err
+            except ValueError as err:
+                raise ReadingError("non_monotonic", str(err)) from err
+            await self._async_save_readings(updated, changed=reading.timestamp)
+
+            return self._saved_reading(reading.timestamp)
+
+    async def async_delete_reading(self, timestamp: Any) -> _ReadingT:
+        """Delete one reading at an exact timestamp."""
+        normalized_timestamp = self._normalize_timestamp(timestamp)
+
+        async with self._lock:
+            self._require_active()
+            try:
+                updated, deleted = remove_reading(
+                    self._readings, normalized_timestamp
+                )
+            except KeyError as err:
+                raise ReadingError(
+                    "reading_not_found", "No reading exists at this timestamp"
+                ) from err
+            await self._async_save_readings(updated)
+
+        return deleted
+
+    def _saved_reading(self, timestamp: datetime) -> _ReadingT:
+        """Return the committed reading, including any values derived during the write."""
+        return next(item for item in self._readings if item.timestamp == timestamp)
+
+    def _make_reading(
+        self, value: Any, timestamp: Any, fields: dict[str, Any] | None
+    ) -> _ReadingT:
+        """Validate input for a single reading before modifying the timeline."""
+        raise NotImplementedError
+
+    def _make_replacement(
+        self, original: datetime, value: Any, timestamp: Any, fields: dict[str, Any] | None
+    ) -> _ReadingT:
+        """Validate an edit under the write lock, using the original reading if needed."""
+        return self._make_reading(value, timestamp, fields)
+
+    async def _async_save_readings(
+        self, updated: list[_ReadingT], *, changed: datetime | None = None
+    ) -> None:
+        """Persist a timeline with the timestamp of any added or edited reading."""
+        raise NotImplementedError
+
+    @staticmethod
+    def _normalize_timestamp(value: Any) -> datetime:
+        """Parse a timestamp and interpret naive values in the HA timezone."""
+        if isinstance(value, datetime):
+            timestamp = value
+        elif isinstance(value, str):
+            timestamp = dt_util.parse_datetime(value)
+            if timestamp is None:
+                raise ReadingError("invalid_timestamp", "Invalid date and time")
+        else:
+            raise ReadingError("invalid_timestamp", "Invalid date and time")
+
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            timestamp = timestamp.replace(tzinfo=dt_util.get_default_time_zone())
+        return dt_util.as_utc(timestamp)
+
+    @staticmethod
+    def _normalize_value(value: Any) -> float:
+        """Return a finite non-negative meter value."""
+        try:
+            normalized = float(value)
+        except (TypeError, ValueError, OverflowError) as err:
+            raise ReadingError(
+                "invalid_value", "The meter reading is not a number"
+            ) from err
+        if not math.isfinite(normalized) or normalized < 0:
+            raise ReadingError(
+                "invalid_value", "The meter reading must be finite and non-negative"
+            )
+        return normalized
+
+
+class ManualEnergyMetering(BaseMeter[Reading]):
+    """Hold one manual meter's readings and Energy Dashboard statistics."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, name: str) -> None:
+        """Initialize a utility meter and its optional unit conversions."""
+        super().__init__(hass, entry, name)
         self.gas_conversion = (
             GasConversion.from_input(entry.data)
             if self.meter_type == METER_TYPE_GAS
             else None
         )
-        self._store: Store[dict[str, Any]] = Store(
-            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{self.meter_id}"
-        )
-        self._readings: list[Reading] = []
-        self._listeners: set[Callable[[], None]] = set()
-        self._lock = asyncio.Lock()
         self._statistics_baseline: float | None = None
         self._statistics_excluded_hours: set[datetime] = set()
         self._statistics_import_source: str | None = None
@@ -181,18 +363,6 @@ class ManualEnergyMetering:
         self.async_update_secondary_sensor: (
             Callable[[str, bool], Awaitable[None]] | None
         ) = None
-
-    @property
-    def finalized(self) -> bool:
-        """Read the current entry setting, including changes pending a reload."""
-        return self.entry.data.get(CONF_FINALIZED, False)
-
-    def _require_active(self) -> None:
-        """Raise ReadingError before changing readings or adding a secondary unit."""
-        if self.finalized:
-            raise ReadingError(
-                "meter_finalized", "This meter has been finalized."
-            )
 
     @property
     def statistic_id(self) -> str:
@@ -263,16 +433,6 @@ class ManualEnergyMetering:
         return meter_unit_class(self.unit)
 
     @property
-    def readings(self) -> tuple[Reading, ...]:
-        """Return an immutable snapshot of readings."""
-        return tuple(self._readings)
-
-    @property
-    def latest_reading(self) -> Reading | None:
-        """Return the chronologically latest reading."""
-        return self._readings[-1] if self._readings else None
-
-    @property
     def statistics_baseline(self) -> float:
         """Return the fixed baseline used by the cumulative statistic."""
         return self._statistics_baseline or 0.0
@@ -313,18 +473,6 @@ class ManualEnergyMetering:
         except CsvTransferError:
             # The absolute register can overflow even when its differences fit.
             return None
-
-    @callback
-    def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
-        """Register an update listener."""
-        self._listeners.add(listener)
-
-        @callback
-        def remove_listener() -> None:
-            """Unregister the listener created by the enclosing call."""
-            self._listeners.discard(listener)
-
-        return remove_listener
 
     async def async_load(self) -> None:
         """Load readings and attempt to restore current or legacy secondary statistics."""
@@ -500,11 +648,6 @@ class ManualEnergyMetering:
                 )
             if self.async_update_secondary_sensor is not None:
                 await self.async_update_secondary_sensor(unit, enabled)
-
-    async def async_wait_for_pending_writes(self) -> None:
-        """Let in-flight reading and option writes finish before a reload."""
-        async with self._lock:
-            return
 
     def energy_statistic_id(self, unit: str) -> str:
         """Prefer the entity's dated statistics after the recorder has backfilled them."""
@@ -753,22 +896,13 @@ class ManualEnergyMetering:
             (buckets,), units, allow_unavailable=allow_unavailable
         )
 
-    async def async_add_reading(self, value: Any, timestamp: Any) -> Reading:
-        """Validate and publish a reading, raising ReadingError for finalized meters."""
-        reading = Reading(
-            timestamp=self._normalize_timestamp(timestamp),
-            value=self._normalize_value(value),
-        )
-
-        async with self._lock:
-            self._require_active()
-            try:
-                updated = upsert_reading(self._readings, reading)
-            except ValueError as err:
-                raise ReadingError("non_monotonic", str(err)) from err
-            await self._async_save_readings(updated)
-
-        return reading
+    def _make_reading(
+        self, value: Any, timestamp: Any, fields: dict[str, Any] | None
+    ) -> Reading:
+        """Validate a scalar reading and reject vehicle fields on a utility meter."""
+        if fields:
+            raise ReadingError("invalid_refueling", "Select a vehicle for refueling")
+        return Reading(self._normalize_timestamp(timestamp), self._normalize_value(value))
 
     async def async_import_readings(
         self,
@@ -823,59 +957,11 @@ class ManualEnergyMetering:
                 imported_statistics_source=source,
             )
 
-    async def async_update_reading(
-        self, original_timestamp: Any, value: Any, timestamp: Any
-    ) -> Reading:
-        """Atomically update one reading on an active meter."""
-        original = self._normalize_timestamp(original_timestamp)
-        reading = Reading(
-            timestamp=self._normalize_timestamp(timestamp),
-            value=self._normalize_value(value),
-        )
-
-        async with self._lock:
-            self._require_active()
-            try:
-                updated, _ = replace_reading(
-                    self._readings, original, reading
-                )
-            except KeyError as err:
-                raise ReadingError(
-                    "reading_not_found", "No reading exists at this timestamp"
-                ) from err
-            except DuplicateTimestampError as err:
-                raise ReadingError(
-                    "timestamp_exists",
-                    "Another reading already exists at the selected timestamp",
-                ) from err
-            except ValueError as err:
-                raise ReadingError("non_monotonic", str(err)) from err
-            await self._async_save_readings(updated)
-
-        return reading
-
-    async def async_delete_reading(self, timestamp: Any) -> Reading:
-        """Delete one reading at an exact timestamp on an active meter."""
-        normalized_timestamp = self._normalize_timestamp(timestamp)
-
-        async with self._lock:
-            self._require_active()
-            try:
-                updated, deleted = remove_reading(
-                    self._readings, normalized_timestamp
-                )
-            except KeyError as err:
-                raise ReadingError(
-                    "reading_not_found", "No reading exists at this timestamp"
-                ) from err
-            await self._async_save_readings(updated)
-
-        return deleted
-
     async def _async_save_readings(
         self,
         updated: list[Reading],
         *,
+        changed: datetime | None = None,
         imported_excluded_hours: set[datetime] | None = None,
         imported_statistics_source: str | None = None,
     ) -> None:
@@ -913,11 +999,7 @@ class ManualEnergyMetering:
         self._async_delete_statistics_rows(self.statistic_id, delete_starts)
         self._async_publish_batches(batches)
         self._async_update_entity_statistics(self.unit, batches, delete_starts)
-        for listener in tuple(self._listeners):
-            try:
-                listener()
-            except Exception:
-                _LOGGER.exception("Could not notify a reading listener for %s", self.name)
+        self._notify_listeners()
 
         if self.cumulative_entity_id is not None:
             try:
@@ -1153,33 +1235,3 @@ class ManualEnergyMetering:
             unit_class=meter_unit_class(unit),
             unit_of_measurement=unit,
         )
-
-    def _normalize_timestamp(self, value: Any) -> datetime:
-        """Parse a timestamp and interpret naive values in the HA timezone."""
-        if isinstance(value, datetime):
-            timestamp = value
-        elif isinstance(value, str):
-            timestamp = dt_util.parse_datetime(value)
-            if timestamp is None:
-                raise ReadingError("invalid_timestamp", "Invalid date and time")
-        else:
-            raise ReadingError("invalid_timestamp", "Invalid date and time")
-
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            timestamp = timestamp.replace(tzinfo=dt_util.get_default_time_zone())
-        return dt_util.as_utc(timestamp)
-
-    @staticmethod
-    def _normalize_value(value: Any) -> float:
-        """Return a finite non-negative meter value."""
-        try:
-            normalized = float(value)
-        except (TypeError, ValueError) as err:
-            raise ReadingError(
-                "invalid_value", "The meter reading is not a number"
-            ) from err
-        if not math.isfinite(normalized) or normalized < 0:
-            raise ReadingError(
-                "invalid_value", "The meter reading must be finite and non-negative"
-            )
-        return normalized
